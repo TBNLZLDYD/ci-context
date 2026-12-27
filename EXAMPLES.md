@@ -6,6 +6,14 @@
 > `src/ci_context/cli/cache.py`) and from a real failed run verified against that
 > source (`TBNLZLDYD/ci-context` Run **30432597129**, 2026-07-29).
 >
+> **Capture note (2026-12-27):** the run outputs below were captured before the
+> latest correctness fixes. Current output adds `--repo` / `--attempt` to quick
+> actions, uses `gh browse` for commits, may include a Data Gaps & Warnings
+> section, and includes `warnings`, `log_coverage`, `workflow_path` and
+> eligible-run counts in JSON. Failure rates now count only completed
+> success/failure runs. Treat the numeric values below as historical captures,
+> not as a guaranteed current-output diff.
+>
 > **Shape of each example.** Every example below follows the same pattern:
 >
 > 1. The **command** being run (real arguments, run ID, commit SHA)
@@ -70,9 +78,9 @@ History Pattern (29 runs analyzed)
 Failure rate: 17% overall · 0% recent · trend: decreasing
 
 Quick Actions
-  gh run view 30432597129 --log
-  gh run rerun 30432597129 --failed
-  gh repo view TBNLZLDYD/ci-context --commit ef1b4e7
+  gh run view 30432597129 --repo TBNLZLDYD/ci-context --attempt 2 --log
+  gh run rerun 30432597129 --repo TBNLZLDYD/ci-context --failed
+  gh browse ef1b4e7 --repo TBNLZLDYD/ci-context
 ```
 
 > **What this demonstrates.** The default six-section layout:
@@ -85,9 +93,9 @@ Quick Actions
 
 ## 2. `gh run --json` — machine-readable JSON
 
-The same report serialized as JSON. The top-level keys are exactly
-`run` / `errors` / `commit` / `pr` / `history`; optional context becomes `null` when
-absent — this mirrors the schema the JSON renderer emits.
+The same report serialized as JSON. At the time of this capture the top-level keys
+were `run` / `errors` / `commit` / `pr` / `history`; optional context becomes
+`null` when absent. Current output also includes `warnings` and `log_coverage`.
 
 ```bash
 uv run ci-context gh run 30432597129 --repo TBNLZLDYD/ci-context --json
@@ -214,9 +222,9 @@ History Pattern
 (history analysis skipped)
 
 Quick Actions
-  gh run view 30432597129 --log
-  gh run rerun 30432597129 --failed
-  gh repo view TBNLZLDYD/ci-context --commit ef1b4e7
+  gh run view 30432597129 --repo TBNLZLDYD/ci-context --attempt 2 --log
+  gh run rerun 30432597129 --repo TBNLZLDYD/ci-context --failed
+  gh browse ef1b4e7 --repo TBNLZLDYD/ci-context
 ```
 
 > **What this demonstrates.** The `(history analysis skipped)` placeholder replaces
@@ -227,8 +235,8 @@ Quick Actions
 
 ## 4. `gh run` with a `[new]` error (no history match)
 
-When the matcher finds neither an exact nor a Levenshtein-similar fingerprint, the
-rendered match type is `[new]` — a first occurrence. `first_seen` and `last_seen`
+When the matcher finds neither an exact match nor a similar normalized message,
+the rendered match type is `[new]` — a first occurrence. `first_seen` and `last_seen`
 are empty, `related_runs` is an empty array, and there is no `commit_pattern_hint`.
 
 ```bash
@@ -266,9 +274,9 @@ History Pattern (30 runs analyzed)
 Failure rate: 23% overall · 10% recent · trend: stable
 
 Quick Actions
-  gh run view 31234567890 --log
-  gh run rerun 31234567890 --failed
-  gh repo view acme/widgets --commit 9c1f2a3
+  gh run view 31234567890 --repo acme/widgets --attempt 1 --log
+  gh run rerun 31234567890 --repo acme/widgets --failed
+  gh browse 9c1f2a3 --repo acme/widgets
 ```
 
 > **What this demonstrates.** `[new]` renders exactly like the other match types —

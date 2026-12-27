@@ -49,7 +49,9 @@ ci-context gh run 12345
 
 That's the whole loop — one command turns a run ID into a six-section report
 covering Run Overview, Extracted Errors, Commit Context, PR Context, History
-Pattern, and Quick Actions.
+Pattern, and Quick Actions. When context could not be fetched completely, a
+Data Gaps & Warnings section appears near the top instead of being omitted
+silently.
 
 ## Features
 
@@ -57,18 +59,25 @@ Pattern, and Quick Actions.
   (auto-detected in that priority order).
 - **Error extraction** — regex-based, tail-first scan, deduplicates
   across failed jobs, tags each error with a confidence level (high / medium
-  / low) and the originating step. Capped at 10 per run.
+  / low) and the originating step. Capped at 10 per run. If any failed-job
+  log cannot be read, the report lists the missing jobs and the reason.
 - **Commit context** — triggering SHA, message, author, file list with
-  `+/-` counts, dependency-change detection.
+  `+/-` counts.
 - **PR context** — title, number, author, state, review verdicts, latest
   review comment, and a body snippet (JSON output only; only when the run is
   `pull_request*` triggered).
 - **History pattern matching** — classifies every error as `[exact]`,
   `[similar]`, or `[new]` against the last N runs of the same workflow;
-  shows failure-rate trend and a commit-pattern hint when recurrences
-  share a common shape.
+  `[similar]` compares normalized messages within the same error type, not
+  hash digests. Also shows a failure-rate trend and an optional
+  commit-pattern hint.
 - **Fingerprint cache** — recurring-run analysis short-circuits against a
-  7-day SQLite cache (`~/.cache/ci-context/history.db`).
+  7-day SQLite cache (`~/.cache/ci-context/history.db`). Only complete scans
+  count as cache hits; partially read runs are retried, and the cache key
+  includes the workflow attempt.
+- **Data-gap warnings** — partial job-log coverage and failed PR, commit or
+  history lookups are reported in the terminal and in JSON instead of being
+  turned into “no data”.
 - **Reliability** — automatic retry with exponential backoff, rate-limit
   pre-check with friendly error, 10 s network timeout, large-log
   truncation (head + tail windows with a `... (skipped N lines) ...` marker).
@@ -84,7 +93,7 @@ Analyse a single GitHub Actions run and print a failure report.
 | Option | Short | Default | Description |
 |--------|-------|---------|-------------|
 | `--repo` | `-r` | auto-detected from `git remote` | Repository in `owner/repo` format. |
-| `--attempt` | | latest | Attempt number to analyse. |
+| `--attempt` | | latest | Attempt number to analyse. Its own conclusion and metadata are used. |
 | `--force` | | `false` | Analyse non-failure runs (success, in-progress, cancelled, etc.). |
 | `--no-history` | | `false` | Skip history pattern matching. |
 | `--no-pr` | | `false` | Skip PR context fetching. |
@@ -113,7 +122,9 @@ ci-context gh run 12345 --force
 Show recent failed runs for the repository resolved from `--repo` or the
 current git remote. Lists the most recent failed runs and prints the
 overall / recent failure rate plus a trend (`increasing` / `stable` /
-`decreasing`).
+`decreasing`). Rates only count completed runs with a clear success/failure
+outcome; queued, in-progress, cancelled, skipped, neutral, stale and
+action-required runs are excluded.
 
 | Option | Short | Default | Description |
 |--------|-------|---------|-------------|
@@ -209,12 +220,27 @@ sections (terminal) or as one JSON object (`--json`).
 Use `--no-pr` and `--no-history` to skip the slower sections on demand.
 Use `--max-history` to widen or narrow the history window.
 
+When something is missing, the terminal report adds a **Data Gaps & Warnings**
+section after Run Overview. `--json` exposes the same information as
+`warnings` (`source`, `message`) and `log_coverage` (`total_jobs`,
+`fetched_jobs`, `failed_job_ids`). Run and history records also include
+`run.workflow_path`, `history.eligible_runs`, and
+`history.recent_eligible_runs`.
+
+`--attempt N` fetches that attempt's own run metadata and conclusion; it never
+falls back to the latest attempt. Invalid attempts fail with an explicit error.
+
 ## Requirements
 
 - **Python 3.11+** (uses `tomllib`, `match` statements, and modern typing).
 - A **GitHub API token** with access to the target repository — via any
   of the three authentication methods above.
 - Network access to `api.github.com`.
+
+Networking note: for the lifetime of a `GitHubClient`, environment proxy
+variables and the Windows registry proxy lookup are suppressed. Do not create
+multiple `GitHubClient` instances in one process at the same time; closing one
+would restore the process-wide proxy lookup for the others.
 
 ## Installation
 
@@ -251,8 +277,9 @@ uv run pytest
 | Config file | `~/.config/ci-context/config.toml` (`$XDG_CONFIG_HOME` honoured) | `%APPDATA%\ci-context\config.toml` |
 | Cache TTL | 7 days (lazy expiry) | 7 days (lazy expiry) |
 
-The cache only stores error fingerprints and run metadata — never raw logs
-or tokens.
+The cache stores error fingerprints, per-attempt scan records (whether the scan
+was complete, plus failed job ids), and run metadata — never raw logs or
+tokens. A cache schema upgrade drops old cache tables and rebuilds them.
 
 ## Roadmap
 

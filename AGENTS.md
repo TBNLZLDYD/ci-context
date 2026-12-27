@@ -8,7 +8,7 @@ This file provides guidance to coding agents (Kimi Code, Claude Code, etc.) when
 
 ## Current Status: Beta (0.1.0b1)
 
-Feature-complete per architecture.md; all layers implemented and wired: auth -> client -> runs/jobs/commits/prs -> normalizer -> extractor -> fingerprint -> matcher -> cache -> renderers. The only accepted gap: `run_metadata` cache is implemented but not yet consulted by `gh run` (backlog).
+All layers are implemented and wired: auth -> client -> runs/jobs/commits/prs -> normalizer -> extractor -> fingerprint -> matcher -> cache -> renderers. The only accepted gap: `run_metadata` cache is implemented but not yet consulted by `gh run` (backlog). There is no `architecture.md` in the repository; this file and the README are the current source of truth.
 
 ## Commands
 
@@ -53,8 +53,8 @@ CLI (Typer: cli/main.py + cli/gh.py + cli/cache.py)
     -> analysis/extractor.py (multi-pattern regex error extraction)
     -> analysis/fingerprint.py (normalize + SHA256 hash for matching)
     -> analysis/matcher.py (find recurring errors across historical runs)
-    -> cache/db.py (SQLite fingerprint store, single-transaction batch writeback)
-  -> models/ (dataclasses: FailureReport composites run/errors/commit/pr/history)
+    -> cache/db.py (SQLite fingerprints, per-attempt scan records, single-transaction writeback)
+  -> models/ (dataclasses: FailureReport composites run/errors/commit/pr/history + warnings/coverage)
   -> output/{rich_renderer,json_renderer}.py
 ```
 
@@ -75,27 +75,27 @@ CLI (Typer: cli/main.py + cli/gh.py + cli/cache.py)
 | Package | Purpose | Status |
 | ------- | ------- | ------ |
 | `cli/` | Typer commands. `main.py` = root app + `gh`/`cache` sub-typers. `gh.py` = thin command layer: `run` / `recent` / `repo` (validation, orchestration, render dispatch). `cache.py` = `stats`/`clear`/`purge`. `repo_utils.py` = git remote -> owner/repo inference. | Done |
-| `github/` | All GitHub API interaction. `client.py` owns PyGithub + httpx instances, rate-limit tracking, retry, and process-scoped proxy suppression (restored on close). `auth.py` resolves token (CLI -> config file -> gh auth). `exceptions.py` = custom error hierarchy (AuthError, RateLimitError, RunNotFoundError). `runs.py`/`jobs.py`/`commits.py`/`prs.py` = module functions over the client. | Done |
-| `report_builder.py` | Report assembly: `extract_errors_from_jobs()` (cross-job merge), `build_history()` (historical run scan + fingerprint cache read/write + matcher), `iso_utc()`. Owns all stderr progress messages for these steps. | Done |
-| `analysis/` | Log processing pipeline. `normalizer`/`patterns`/`extractor`/`fingerprint`/`matcher` all implemented. Similarity is computed on 16-char hex fingerprints (not raw messages), so the O(mn) Levenshtein DP is bounded at 256 cells per comparison; `difflib` is intentionally not used (its block-ratio semantics inflate similarity for rearranged substrings). | Done |
-| `models/` | Single module of pure dataclasses: `WorkflowRunInfo`, `ExtractedError`, `ChangedFile`, `CommitInfo`, `ReviewComment`, `PRInfo`, `PatternMatch`, `HistoryReport`, `FailureReport`. Was split into per-domain files; merged because the classes are small and evolve together. | Done |
+| `github/` | All GitHub API interaction. `client.py` owns PyGithub + httpx instances, rate-limit tracking, retry, and process-scoped proxy suppression (restored on close). `auth.py` resolves token (CLI -> config file -> gh auth). `exceptions.py` = custom error hierarchy (AuthError, RateLimitError, RunNotFoundError, AttemptNotFoundError). `runs.py`/`jobs.py`/`commits.py`/`prs.py` = module functions over the client. `--attempt` uses the attempt-specific REST endpoints for both run metadata and jobs; no latest-attempt fallback. | Done |
+| `report_builder.py` | Report assembly: `extract_errors_from_jobs()` (cross-job merge + job-log coverage/warnings), `build_history()` (same-workflow scan, per-attempt complete-scan cache, time/eligible counts, warnings), `iso_utc()`. Callers/renderers show warnings; this module no longer prints progress itself. | Done |
+| `analysis/` | Log processing pipeline. `normalizer`/`patterns`/`extractor`/`fingerprint`/`matcher` all implemented. `ErrorPattern` can require block context, stop on an end pattern, and choose the first or last location. Languages are isolated by pattern context rather than relying on callers to pass `language`. `[similar]` compares normalized messages within the same error_type (threshold > 0.8); the SHA fingerprint is only for exact identity. | Done |
+| `models/` | Single module of pure dataclasses: `WorkflowRunInfo` (includes `workflow_path`), `ExtractedError`, `ErrorExtractionResult`, `JobLogCoverage`, `ReportWarning`, `ChangedFile`, `CommitInfo`, `ReviewComment`, `PRInfo`, `PatternMatch`, `HistoryReport` (includes eligible-run counts), `FailureReport` (includes `warnings`/`log_coverage`). | Done |
 | `output/` | Render `FailureReport` -> terminal (Rich) or JSON. Both implemented and wired into the CLI. `render_report` pins `color_system` so ambient `TERM=dumb`/`NO_COLOR` cannot leak into captured output — the `no_color` flag is the only switch. | Done |
-| `cache/` | SQLite for error fingerprints + run metadata. `db.py` = three tables, lazy TTL expiry, corruption recovery; `store_fingerprints()` writes a whole run's set in ONE transaction (a partially cached run would never be re-scanned). | Done |
+| `cache/` | SQLite for error fingerprints, per-attempt scan records and run metadata. `db.py` = four tables (`fingerprints`, `fingerprint_occurrences`, `history_scans`, `run_metadata`), lazy TTL expiry, corruption recovery, `PRAGMA user_version` schema rebuilds. `store_fingerprints()` writes the scan row and its occurrences in ONE transaction. Only complete scans count as cache hits; failed-job coverage and attempt are part of the key. | Done |
 
 The old `config/` package was deleted on 2026-08-21 (empty TOML placeholder with no consumers; auth reads the config file directly). Rebuild it only when a second config key exists.
 
 ### Error Extraction Pipeline (Implemented)
 
 1. `normalizer.py` -- strip ANSI codes, GHA timestamp prefixes, `##[section]`/`::group::`/`::endgroup::` markers; collapse consecutive blank lines; preserve original line numbers
-2. `patterns.py` -- `ErrorPattern` dataclass: `start_pattern` (detect block start) -> `message_pattern` (extract message) -> `location_pattern` (extract file:line) -> `end_condition` (block boundary)
-3. `extractor.py` -- scan log tail-first, match patterns, deduplicate by (error_type + message), assign confidence (high/medium/low), cap at 10 errors
+2. `patterns.py` -- `ErrorPattern` dataclass: `start_pattern` (detect block start) -> `message_pattern` (extract message) -> `location_pattern` (extract file:line) -> `end_condition` (block boundary). Optional `context_pattern` rejects another language's exception line, `end_pattern` stops on content (Go panic stacks), `location_select="last"` picks the innermost Python frame.
+3. `extractor.py` -- scan multi-line block patterns first, then single-line patterns (tail-first within each pass), match patterns, deduplicate by (error_type + message), assign confidence (high/medium/low), cap at 10 errors. Python has a bare-exception fallback for lines without a Traceback; Node shared exception names require a JS stack/Uncaught context unless `language` is explicit.
 4. `report_builder.py` -- merge errors across jobs by (error_type, message), re-sort by confidence, re-apply the 10-error cap
 5. `fingerprint.py` -- normalize values in error messages (numbers->`<NUM>`, paths->`<ROOT>/`, SHAs->`<SHA>`), lowercase, SHA256 first 16 hex chars
-6. `matcher.py` -- compare fingerprints across last N workflow runs; exact match -> `[EXACT]`, Levenshtein similarity > 0.8 -> `[SIMILAR]`, else -> `[NEW]`
+6. `matcher.py` -- exact match uses the SHA fingerprint; `[SIMILAR]` compares normalized messages of the same error_type (Levenshtein similarity > 0.8); otherwise `[NEW]`
 
 ## Known Bugs
 
-None currently known.
+None currently known. The 2026-12-27 audit fixes are covered by the test suite (attempt endpoints, cache TTL/scan records, pattern isolation, warnings, etc.).
 
 ## Known Missing Features
 

@@ -39,21 +39,26 @@ ci-context gh run 12345
 
 整个工作流就是一条命令：把 run ID 变成一份六段式报告——Run Overview、
 Extracted Errors、Commit Context、PR Context、History Pattern、Quick
-Actions。
+Actions。若部分上下文没抓全，报告会在靠前位置增加 Data Gaps & Warnings
+一段，而不是悄悄留空。
 
 ## 功能特性
 
 - **认证** — `--token` 参数、配置文件、`gh auth login` 三选一，按优先级自动选取。
 - **错误提取** — 基于正则的尾优先扫描，跨失败 job 去重，每条错误带置信度
-  等级（high / medium / low）和来源 step，每 run 上限 10 条。
+  等级（high / medium / low）和来源 step，每 run 上限 10 条。任何失败 job
+  的日志读不到时，报告会列出缺失的 job 和原因。
 - **Commit 上下文** — 触发 SHA、commit message、作者、变更文件列表（含
-  `+/-` 行数）和依赖变更检测。
+  `+/-` 行数）。
 - **PR 上下文** — 标题、编号、作者、状态、review 结论、最新 review 评论
   及正文摘要（仅 JSON 输出；仅在 run 由 `pull_request*` 触发时出现）。
 - **历史模式匹配** — 将每条错误在最近 N 次同 workflow 的 run 中分类为
-  `[exact]` / `[similar]` / `[new]`；展示失败率趋势；若多次复发共享
-  同一模式，给出 commit pattern 提示。
-- **指纹缓存** — 复现性分析走 7 天 SQLite 缓存（`~/.cache/ci-context/history.db`）短路。
+  `[exact]` / `[similar]` / `[new]`；`[similar]` 在相同错误类型内比较
+  规范化消息，而不是比较哈希。也会展示失败率趋势和可选的 commit pattern 提示。
+- **指纹缓存** — 复现性分析走 7 天 SQLite 缓存（`~/.cache/ci-context/history.db`）。
+  只有完整扫描才命中缓存，读了一半的 run 会重试，缓存键包含 workflow attempt。
+- **数据缺口提示** — job 日志不完整、PR/commit/历史抓取失败会在终端和 JSON
+  里明说，不再被当成“没有这项数据”。
 - **可靠性** — 自动指数退避重试、速率限制预检并给出友好错误、10 秒网络
   超时、超大日志截断（头尾窗口 + `... (skipped N lines) ...` 标记）。
 - **两种输出格式** — Rich 彩色终端报告（默认）与符合 F6 schema 的 JSON（`--json`）。
@@ -67,7 +72,7 @@ Actions。
 | 选项 | 短选项 | 默认值 | 描述 |
 |------|--------|--------|------|
 | `--repo` | `-r` | 从 `git remote` 推断 | 仓库标识，格式 `owner/repo`。 |
-| `--attempt` | | 最新 | 要分析的 attempt 编号。 |
+| `--attempt` | | 最新 | 要分析的 attempt 编号；结论和元数据都来自这一次。 |
 | `--force` | | `false` | 分析非失败 run（成功、进行中、已取消等）。 |
 | `--no-history` | | `false` | 跳过历史模式匹配。 |
 | `--no-pr` | | `false` | 跳过 PR 上下文获取。 |
@@ -95,7 +100,9 @@ ci-context gh run 12345 --force
 
 展示当前仓库最近的失败 run。优先使用 `--repo` 指定仓库，否则从当前
 `git remote` 推断。除列出失败 run 外，还会输出整体 vs. 近期失败率
-以及趋势（`increasing` / `stable` / `decreasing`）。
+以及趋势（`increasing` / `stable` / `decreasing`）。失败率只统计有明确
+成功/失败结果的已完成 run；排队中、运行中、已取消、已跳过、neutral、
+stale 和 action_required 的 run 不计入。
 
 | 选项 | 短选项 | 默认值 | 描述 |
 |------|--------|--------|------|
@@ -190,11 +197,24 @@ ci-context cache clear
 通过 `--no-pr` 与 `--no-history` 按需跳过较慢的段落；通过
 `--max-history` 调整历史窗口大小。
 
+有内容缺失时，终端报告会在 Run Overview 后增加 **Data Gaps & Warnings**
+一段。`--json` 用 `warnings`（`source`、`message`）和 `log_coverage`
+（`total_jobs`、`fetched_jobs`、`failed_job_ids`）提供同样的信息；run 和
+history 记录还新增了 `run.workflow_path`、`history.eligible_runs` 和
+`history.recent_eligible_runs`。
+
+`--attempt N` 会取第 N 次 attempt 自己的 run 信息和结论，不会退回到最新
+attempt；不存在的 attempt 会明确报错。
+
 ## 系统要求
 
 - **Python 3.11+**（用到 `tomllib`、`match` 语句与现代类型注解）。
 - 一枚能访问目标仓库的 **GitHub API token**——通过上述三种认证方式之一获取。
 - 能访问 `api.github.com` 的网络。
+
+网络说明：`GitHubClient` 存活期间会屏蔽环境变量和 Windows 注册表中的代理
+设置。不要在同一个进程里同时创建多个 `GitHubClient`；关闭其中一个会把
+进程级代理设置恢复给其余实例。
 
 ## 安装
 
@@ -231,7 +251,9 @@ uv run pytest
 | 配置文件 | `~/.config/ci-context/config.toml`（尊重 `$XDG_CONFIG_HOME`） | `%APPDATA%\ci-context\config.toml` |
 | 缓存 TTL | 7 天（懒过期） | 7 天（懒过期） |
 
-缓存中只保存错误指纹与 run 元数据——不会写入原始日志，也不会写入 token。
+缓存保存错误指纹、按 attempt 记录的扫描状态（是否完整、哪些 job 失败）
+与 run 元数据——不写原始日志，也不写 token。缓存结构升级时会丢弃旧缓存表
+并重建。
 
 ## 许可证
 
