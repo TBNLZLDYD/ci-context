@@ -9,8 +9,10 @@ from ci_context.models import (
     ExtractedError,
     FailureReport,
     HistoryReport,
+    JobLogCoverage,
     PatternMatch,
     PRInfo,
+    ReportWarning,
     ReviewComment,
     WorkflowRunInfo,
 )
@@ -114,6 +116,21 @@ class TestRenderReportSections(unittest.TestCase):
             "Quick Actions",
         ):
             self.assertIn(expected, out, f"missing section title: {expected}")
+
+    def test_warnings_and_coverage_render_before_errors(self) -> None:
+        report = FailureReport(
+            run=_make_run(),
+            errors=[_make_error()],
+            warnings=[ReportWarning(source="job_logs", message="log missing")],
+            log_coverage=JobLogCoverage(
+                total_jobs=3, fetched_jobs=2, failed_job_ids=[17]
+            ),
+        )
+        out = render_report(report)
+        self.assertIn("Data Gaps & Warnings", out)
+        self.assertIn("2 of 3 read", out)
+        self.assertIn("[job_logs] log missing", out)
+        self.assertLess(out.index("Data Gaps & Warnings"), out.index("Extracted Errors"))
 
     def test_run_identity_appears_in_header_and_overview(self):
         """Run id, workflow name and conclusion must appear in the banner+overview."""
@@ -221,8 +238,10 @@ class TestRenderReportMissingContext(unittest.TestCase):
         """With no commit/PR, only the run-level quick actions may be shown."""
         report = FailureReport(run=_make_run(), commit=None, pr=None)
         out = render_report(report)
-        self.assertIn("gh run view 12345 --log", out)
-        self.assertIn("gh run rerun 12345 --failed", out)
+        self.assertIn(
+            "gh run view 12345 --repo owner/repo --attempt 2 --log", out
+        )
+        self.assertIn("gh run rerun 12345 --repo owner/repo --failed", out)
         self.assertNotIn("gh repo view", out)
         self.assertNotIn("gh pr view", out)
 
@@ -356,7 +375,7 @@ class TestRenderMalformedRunUrl(unittest.TestCase):
         # The header subtitle is omitted (no repo to show) but the report renders.
         self.assertIn("CI Failure Report", out)
         self.assertIn("Quick Actions", out)
-        self.assertIn("gh repo view <owner/repo> --commit 0123456", out)
+        self.assertIn("gh browse 0123456 --repo <owner/repo>", out)
 
 
 if __name__ == "__main__":

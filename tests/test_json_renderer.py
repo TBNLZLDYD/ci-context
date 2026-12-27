@@ -10,8 +10,10 @@ from ci_context.models import (
     ExtractedError,
     FailureReport,
     HistoryReport,
+    JobLogCoverage,
     PatternMatch,
     PRInfo,
+    ReportWarning,
     ReviewComment,
     WorkflowRunInfo,
 )
@@ -31,6 +33,7 @@ def _make_run(**overrides: object) -> WorkflowRunInfo:
         "url": "https://github.com/owner/repo/actions/runs/12345",
         "attempt": 2,
         "duration_seconds": 3661.0,
+        "workflow_path": ".github/workflows/ci.yml",
     }
     defaults.update(overrides)
     return WorkflowRunInfo(**defaults)  # type: ignore[arg-type]
@@ -76,6 +79,8 @@ def _make_full_report() -> FailureReport:
             failure_rate="40%",
             recent_failure_rate="60%",
             trend="increasing",
+            eligible_runs=12,
+            recent_eligible_runs=7,
             pattern_matches=[
                 PatternMatch(
                     fingerprint="abc123",
@@ -100,9 +105,12 @@ class TestRenderJsonStructure(unittest.TestCase):
         self.assertIsInstance(payload, dict)
 
     def test_top_level_keys(self):
-        """The payload must expose run/errors/commit/pr/history as top-level keys."""
+        """The payload must expose all report sections plus warnings/coverage."""
         payload = json.loads(render_json(_make_full_report()))
-        self.assertEqual(set(payload.keys()), {"run", "errors", "commit", "pr", "history"})
+        self.assertEqual(
+            set(payload.keys()),
+            {"run", "errors", "commit", "pr", "history", "warnings", "log_coverage"},
+        )
 
     def test_run_fields_serialized(self):
         """Run must carry the full run metadata as flat fields."""
@@ -115,6 +123,7 @@ class TestRenderJsonStructure(unittest.TestCase):
         self.assertEqual(run["event"], "push")
         self.assertEqual(run["attempt"], 2)
         self.assertEqual(run["duration_seconds"], 3661.0)
+        self.assertEqual(run["workflow_path"], ".github/workflows/ci.yml")
 
     def test_errors_serialized(self):
         """Each error must expose all extracted fields as flat fields."""
@@ -200,6 +209,8 @@ class TestRenderJsonContexts(unittest.TestCase):
         self.assertEqual(history["failure_rate"], "40%")
         self.assertEqual(history["recent_failure_rate"], "60%")
         self.assertEqual(history["trend"], "increasing")
+        self.assertEqual(history["eligible_runs"], 12)
+        self.assertEqual(history["recent_eligible_runs"], 7)
         match = history["pattern_matches"][0]
         self.assertEqual(match["fingerprint"], "abc123")
         self.assertEqual(match["match_type"], "exact")
@@ -208,6 +219,24 @@ class TestRenderJsonContexts(unittest.TestCase):
         self.assertEqual(match["last_seen"], "2026-01-05")
         self.assertEqual(match["related_runs"], [1, 2])
         self.assertEqual(match["commit_pattern_hint"], "Followed dependency updates")
+
+    def test_warnings_and_log_coverage_serialized(self):
+        report = FailureReport(
+            run=_make_run(),
+            warnings=[ReportWarning(source="job_logs", message="log missing")],
+            log_coverage=JobLogCoverage(
+                total_jobs=3, fetched_jobs=2, failed_job_ids=[17]
+            ),
+        )
+        payload = json.loads(render_json(report))
+        self.assertEqual(
+            payload["warnings"],
+            [{"source": "job_logs", "message": "log missing"}],
+        )
+        self.assertEqual(
+            payload["log_coverage"],
+            {"total_jobs": 3, "fetched_jobs": 2, "failed_job_ids": [17]},
+        )
 
 
 class TestRenderJsonUnicode(unittest.TestCase):

@@ -51,6 +51,7 @@ def render_report(
     console.print()
     console.print(_run_overview(report.run))
     console.print()
+    _print_warnings(console, report)
     _print_errors(console, report.errors, error_lines)
     console.print()
     _print_commit(console, report.commit)
@@ -62,6 +63,27 @@ def render_report(
     _print_quick_actions(console, report)
 
     return buffer.getvalue()
+
+
+def _print_warnings(console: Console, report: FailureReport) -> None:
+    """Show missing/partial context before the main evidence sections."""
+    coverage = report.log_coverage
+    coverage_gap = coverage is not None and coverage.fetched_jobs < coverage.total_jobs
+    if not report.warnings and not coverage_gap:
+        return
+    console.print(Text("Data Gaps & Warnings", style="bold underline"))
+    if coverage_gap and coverage is not None:
+        failed_ids = ", ".join(str(job_id) for job_id in coverage.failed_job_ids)
+        console.print(
+            Text(
+                f"Job logs: {coverage.fetched_jobs} of {coverage.total_jobs} read; "
+                f"missing job ids: {failed_ids or 'unknown'}",
+                style="yellow",
+            )
+        )
+    for warning in report.warnings:
+        console.print(Text(f"[{warning.source}] {warning.message}", style="yellow"))
+    console.print()
 
 
 def _owner_repo(url: str) -> str | None:
@@ -213,15 +235,38 @@ def _print_history(console: Console, history: HistoryReport | None) -> None:
             f"recent · trend: {history.trend}"
         )
     )
+    if history.eligible_runs:
+        console.print(
+            Text(
+                f"  Rate based on {history.eligible_runs} completed run(s); "
+                f"{history.recent_eligible_runs} in the recent window.",
+                style="dim",
+            )
+        )
 
 
 def _print_quick_actions(console: Console, report: FailureReport) -> None:
     """Copy-pasteable `gh` commands scoped to what context is available."""
+    repo = _owner_repo(report.run.url) or "<owner/repo>"
+    attempt = f" --attempt {report.run.attempt}" if report.run.attempt else ""
     console.print(Text("Quick Actions", style="bold underline"))
-    console.print(Text(f"  gh run view {report.run.id} --log", style="bold"))
-    console.print(Text(f"  gh run rerun {report.run.id} --failed", style="bold"))
+    console.print(
+        Text(
+            f"  gh run view {report.run.id} --repo {repo}{attempt} --log",
+            style="bold",
+        )
+    )
+    console.print(
+        Text(f"  gh run rerun {report.run.id} --repo {repo} --failed", style="bold")
+    )
     if report.commit is not None:
-        repo = _owner_repo(report.run.url) or "<owner/repo>"
-        console.print(Text(f"  gh repo view {repo} --commit {report.commit.sha[:7]}", style="bold"))
+        console.print(
+            Text(
+                f"  gh browse {report.commit.sha[:7]} --repo {repo}",
+                style="bold",
+            )
+        )
     if report.pr is not None:
-        console.print(Text(f"  gh pr view {report.pr.number}", style="bold"))
+        console.print(
+            Text(f"  gh pr view {report.pr.number} --repo {repo}", style="bold")
+        )

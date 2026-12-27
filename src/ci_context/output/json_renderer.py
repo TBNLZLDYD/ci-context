@@ -11,8 +11,10 @@ from ci_context.models import (
     ExtractedError,
     FailureReport,
     HistoryReport,
+    JobLogCoverage,
     PatternMatch,
     PRInfo,
+    ReportWarning,
     ReviewComment,
     WorkflowRunInfo,
 )
@@ -47,6 +49,7 @@ def _run_to_dict(run: WorkflowRunInfo) -> dict[str, object]:
         "url": run.url,
         "attempt": run.attempt,
         "duration_seconds": run.duration_seconds,
+        "workflow_path": run.workflow_path,
     }
 
 
@@ -107,6 +110,8 @@ def _history_to_dict(history: HistoryReport) -> dict[str, object]:
         "failure_rate": history.failure_rate,
         "recent_failure_rate": history.recent_failure_rate,
         "trend": history.trend,
+        "eligible_runs": history.eligible_runs,
+        "recent_eligible_runs": history.recent_eligible_runs,
         "pattern_matches": [_pattern_match_to_dict(m) for m in history.pattern_matches],
     }
 
@@ -123,6 +128,18 @@ def _error_to_dict(error: ExtractedError) -> dict[str, object]:
     }
 
 
+def _warning_to_dict(warning: ReportWarning) -> dict[str, object]:
+    return {"source": warning.source, "message": warning.message}
+
+
+def _log_coverage_to_dict(coverage: JobLogCoverage) -> dict[str, object]:
+    return {
+        "total_jobs": coverage.total_jobs,
+        "fetched_jobs": coverage.fetched_jobs,
+        "failed_job_ids": coverage.failed_job_ids,
+    }
+
+
 def render_json(report: FailureReport) -> str:
     """Render a FailureReport to the machine-readable JSON string consumed by `--json`."""
     # dict keys deliberately mirror dataclass field names so the JSON schema
@@ -133,6 +150,12 @@ def render_json(report: FailureReport) -> str:
         "commit": _commit_to_dict(report.commit) if report.commit is not None else None,
         "pr": _pr_to_dict(report.pr) if report.pr is not None else None,
         "history": _history_to_dict(report.history) if report.history is not None else None,
+        "warnings": [_warning_to_dict(w) for w in report.warnings],
+        "log_coverage": (
+            _log_coverage_to_dict(report.log_coverage)
+            if report.log_coverage is not None
+            else None
+        ),
     }
     # ensure_ascii=False keeps non-ASCII log content (e.g. Chinese error text)
     # readable instead of escaped; indent=2 for diff-friendly, human-readable output.
