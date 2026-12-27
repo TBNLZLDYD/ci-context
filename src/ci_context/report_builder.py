@@ -14,7 +14,6 @@ from datetime import UTC, datetime
 import httpx
 import requests
 from github.GithubException import GithubException
-from rich.console import Console
 
 from ci_context.analysis.extractor import _MAX_ERRORS, extract_errors
 from ci_context.analysis.fingerprint import compute_fingerprint, normalize_error_message
@@ -26,15 +25,24 @@ from ci_context.analysis.normalizer import normalize_to_text
 from ci_context.cache import db as cache_db
 from ci_context.github.client import GitHubClient
 from ci_context.github.commits import get_commit_message
-from ci_context.github.jobs import FAILURE_CONCLUSIONS, JobInfo, fetch_job_log, get_failed_jobs
-from ci_context.github.runs import get_workflow_file, list_workflow_runs
-from ci_context.models import ExtractedError, HistoryReport, WorkflowRunInfo
+from ci_context.github.jobs import (
+    FAILURE_CONCLUSIONS,
+    RATE_ELIGIBLE_CONCLUSIONS,
+    JobInfo,
+    fetch_job_log_result,
+    get_failed_jobs,
+)
+from ci_context.github.runs import list_workflow_runs
+from ci_context.models import (
+    ErrorExtractionResult,
+    ExtractedError,
+    HistoryReport,
+    JobLogCoverage,
+    ReportWarning,
+    WorkflowRunInfo,
+)
 
 logger = logging.getLogger(__name__)
-
-# User-facing messages go to stderr (as in cli/gh.py) so stdout carries
-# nothing but the rendered report.
-console = Console(stderr=True)
 
 # Confidence ranking for cross-job merge: high > medium > low. Unknown values
 # sort last so a future confidence level never silently jumps to the top.
@@ -56,7 +64,7 @@ def extract_errors_from_jobs(
     client: GitHubClient,
     repo_str: str,
     failed_jobs: list[JobInfo],
-) -> list[ExtractedError]:
+) -> ErrorExtractionResult:
     """Extract errors from every failed job's log, merging duplicates across jobs.
 
     A single logical failure often appears in several jobs (e.g. an import error
@@ -68,18 +76,28 @@ def extract_errors_from_jobs(
     deterministic regardless of job iteration order.
     """
     merged: dict[tuple[str, str], ExtractedError] = {}
-    log_fetch_failures = 0
+    failed_job_ids: list[int] = []
+    messages: list[ReportWarning] = []
+    fetched_jobs = 0
 
     for job in failed_jobs:
-        raw_log = fetch_job_log(client, repo_str, job.id)
-        if raw_log is None:
-            # A failed/expired log fetch is skipped gracefully — missing one
-            # job's log must not abort the whole report. But count the miss so
-            # an *all*-failed fetch can be surfaced below instead of silently
-            # reading as "no errors".
-            log_fetch_failures += 1
+        log_result = fetch_job_log_result(client, repo_str, job.id)
+        if log_result.text is None:
+            # Missing one job's log must not abort the report, but it must be
+            # visible: an empty error list is not the same as a clean run.
+            failed_job_ids.append(job.id)
+            messages.append(
+                ReportWarning(
+                    source="job_logs",
+                    message=(
+                        f"Could not read logs for job {job.id} ({job.name}): "
+                        f"{log_result.error or 'unknown error'}"
+                    ),
+                )
+            )
             continue
-        normalized = normalize_to_text(raw_log)
+        fetched_jobs += 1
+        normalized = normalize_to_text(log_result.text)
         for error in extract_errors(normalized):
             error.step_name = job.name
             key = (error.error_type, error.message)
@@ -88,21 +106,29 @@ def extract_errors_from_jobs(
             else:
                 merged[key] = error
 
-    # "No errors extracted" is only honest when the logs were actually read:
-    # when *every* job-log fetch failed (GitHub expires logs ~90 days), an
-    # empty list means "we couldn't get them", not "the run was clean".
-    if not merged and log_fetch_failures and log_fetch_failures == len(failed_jobs):
-        console.print(
-            f"[dim]Could not fetch any of the {len(failed_jobs)} failed-job "
-            "log(s); errors may be hidden by expired or blocked logs.[/dim]"
-        )
-
     # extract_errors caps at _MAX_ERRORS *per job*, so merging across jobs can
-    # exceed the documented report cap (architecture.md: 10, confidence-sorted).
+    # exceed the shared report cap (10, confidence-sorted).
     # Sort by confidence rank (high first) then re-apply the shared cap.
     results = list(merged.values())
     results.sort(key=lambda e: _CONFIDENCE_RANK.get(e.confidence, 99))
-    return results[:_MAX_ERRORS]
+    return ErrorExtractionResult(
+        errors=results[:_MAX_ERRORS],
+        coverage=JobLogCoverage(
+            total_jobs=len(failed_jobs),
+            fetched_jobs=fetched_jobs,
+            failed_job_ids=failed_job_ids,
+        ),
+        warnings=messages,
+    )
+
+
+def _workflow_file_from_path(path: str) -> str | None:
+    """Return the listing endpoint's filename form from a run's workflow path."""
+    normalized = path.replace("\\", "/").strip()
+    if not normalized:
+        return None
+    name = normalized.rsplit("/", 1)[-1].strip()
+    return name or None
 
 
 def build_history(
@@ -111,6 +137,8 @@ def build_history(
     run_info: WorkflowRunInfo,
     errors: list[ExtractedError],
     max_history: int,
+    *,
+    warnings: list[ReportWarning] | None = None,
 ) -> HistoryReport | None:
     """Match the current errors against past runs of the same workflow.
 
@@ -118,32 +146,51 @@ def build_history(
     logs a warning and returns None so a history hiccup never crashes the
     report that the user actually asked for.
     """
+    notices = warnings if warnings is not None else []
     try:
-        # GitHub's workflow listing endpoint accepts the workflow's *filename*
-        # (or numeric ID), never its display name — resolve it once and reuse.
-        workflow_file = get_workflow_file(client, repo_str, run_info.id)
+        # Use the workflow path already stored on the run.  Never fall back to
+        # a repo-wide history: comparing against other workflows would make
+        # the rates and fingerprints silently wrong.
+        workflow_file = _workflow_file_from_path(run_info.workflow_path)
         if workflow_file is None:
             logger.warning(
-                "Could not resolve workflow file for run %d; history may span other workflows",
+                "Could not determine workflow for run %d; history analysis skipped",
                 run_info.id,
             )
+            notices.append(
+                ReportWarning(
+                    source="history",
+                    message=(
+                        "History analysis skipped: could not determine this run's workflow."
+                    ),
+                )
+            )
+            return None
 
         runs = list_workflow_runs(
             client,
             repo_str,
-            workflow_id=workflow_file,  # None falls back to the most recent workflow
+            workflow_id=workflow_file,
             count=max_history,
         )
         # Exclude the current run so its own errors aren't counted as history.
         historical = [r for r in runs if r.id != run_info.id]
         total = len(historical)
-        failed = [r for r in historical if r.conclusion in FAILURE_CONCLUSIONS]
+        eligible = [
+            r for r in historical if r.conclusion in RATE_ELIGIBLE_CONCLUSIONS
+        ]
+        failed = [r for r in eligible if r.conclusion in FAILURE_CONCLUSIONS]
         failed_runs = len(failed)
 
         # Recent window = first min(10, total) runs; runs are created_at desc,
         # so the first entries are the most recent.
         recent = historical[:10]
-        recent_failed = sum(1 for r in recent if r.conclusion in FAILURE_CONCLUSIONS)
+        recent_eligible = [
+            r for r in recent if r.conclusion in RATE_ELIGIBLE_CONCLUSIONS
+        ]
+        recent_failed = sum(
+            1 for r in recent_eligible if r.conclusion in FAILURE_CONCLUSIONS
+        )
 
         # The per-run fingerprint scan is the expensive part (one commit message
         # + every failed job's log per failed run). match_errors() returns []
@@ -151,38 +198,48 @@ def build_history(
         # nothing to match — the rates/trend below still come for free.
         fps: dict[str, list[HistoricalOccurrence]] = {}
         if errors:
-            # Pull the full repo cache once.  We use the set of run_ids it
-            # contains as the "have we scanned this run before?" signal:
-            # any cached occurrence for a run means the extractor already
-            # ran over it on a previous invocation, and the deterministic
-            # nature of the extractor guarantees the same fingerprint set
-            # will come out, so re-running it would just re-do the work.
-            # A cache read failure must NOT abort history — fall through to
-            # the all-API path and let every run be a cache miss.
+            # Cache hits come from fresh, complete scan records.  Occurrence
+            # rows alone are not enough: a failed run with zero extracted
+            # errors has no occurrence rows, while a partial scan must never
+            # be treated as finished.  A cache read failure must NOT abort
+            # history — fall through to the all-API path and treat every run
+            # as a cache miss.
             cached: dict[str, list[HistoricalOccurrence]] = {}
-            cached_run_ids: set[int] = set()
-            # Index cached occurrences by run id so a cache hit below is
-            # O(occurrences of that run) instead of re-walking every cached
-            # fingerprint for each failed run (an O(total_fingerprints) scan
-            # per hit).
-            cached_by_run: dict[int, list[tuple[str, HistoricalOccurrence]]] = {}
+            cached_keys: set[tuple[int, int]] = set()
+            # Index cached occurrences by (run id, attempt) so a cache hit
+            # below is O(occurrences of that run) instead of re-walking every
+            # cached fingerprint for each failed run.
+            cached_by_run: dict[tuple[int, int], list[tuple[str, HistoricalOccurrence]]] = {}
             try:
+                cached_keys = cache_db.get_complete_scan_keys(repo=repo_str)
                 cached = cache_db.get_fingerprint_occurrences(repo=repo_str)
                 for fp, occs in cached.items():
                     for occ in occs:
-                        cached_run_ids.add(occ.run_id)
-                        cached_by_run.setdefault(occ.run_id, []).append((fp, occ))
+                        key = (occ.run_id, occ.attempt)
+                        cached_by_run.setdefault(key, []).append((fp, occ))
             except Exception as cache_exc:
+                cached_keys = set()
+                cached_by_run = {}
                 logger.warning("Cache read failed in history scan: %s", cache_exc)
+                notices.append(
+                    ReportWarning(
+                        source="history",
+                        message=(
+                            f"History cache read failed; scanned from the API instead: "
+                            f"{cache_exc}"
+                        ),
+                    )
+                )
 
             for run in failed:
-                if run.id in cached_run_ids:
+                cache_key = (run.id, run.attempt)
+                if cache_key in cached_keys:
                     # Cache hit: rebuild the per-fingerprint occurrence
                     # list from cached data instead of re-fetching the
                     # job logs.  All cached fingerprints for this run are
                     # added — the matcher only consults ones matching the
                     # current errors, so extra entries are harmless.
-                    for fp, occ in cached_by_run[run.id]:
+                    for fp, occ in cached_by_run.get(cache_key, []):
                         fps.setdefault(fp, []).append(occ)
                     continue
 
@@ -190,7 +247,9 @@ def build_history(
                 # fetched once and shared by all of that run's error
                 # occurrences — one request per failed run, not per error.
                 try:
-                    commit_message = get_commit_message(client, repo_str, run.head_sha)
+                    commit_message = get_commit_message(
+                        client, repo_str, run.head_sha, warnings=notices
+                    )
                     # Collect fingerprints per run first: the same error in two
                     # jobs of one run must count as ONE occurrence, otherwise
                     # occurrence_count inflates and related_runs duplicates run
@@ -198,20 +257,38 @@ def build_history(
                     # writeback below has the error_type / normalized_message
                     # fields the schema needs.
                     run_fp_to_error: dict[str, ExtractedError] = {}
+                    failed_job_ids: list[int] = []
+                    log_failure_reasons: list[str] = []
                     for job in get_failed_jobs(client, repo_str, run.id):
-                        raw_log = fetch_job_log(client, repo_str, job.id)
-                        if raw_log is None:
+                        log_result = fetch_job_log_result(client, repo_str, job.id)
+                        if log_result.text is None:
+                            failed_job_ids.append(job.id)
+                            log_failure_reasons.append(log_result.error or "unknown error")
                             continue
-                        for error in extract_errors(normalize_to_text(raw_log)):
+                        for error in extract_errors(normalize_to_text(log_result.text)):
                             run_fp_to_error[compute_fingerprint(error)] = error
+                    if failed_job_ids:
+                        notices.append(
+                            ReportWarning(
+                                source="history",
+                                message=(
+                                    f"History run {run.id}: {len(failed_job_ids)} job "
+                                    f"log(s) could not be read; this run was not cached "
+                                    f"and will be retried ({log_failure_reasons[0]})."
+                                ),
+                            )
+                        )
                     run_timestamp = iso_utc(run.created_at)
                     # In-memory occurrence list mirrors what the writeback below
                     # persists: one occurrence per (run, fp), not per job.
-                    for fp in run_fp_to_error:
+                    for fp, error in run_fp_to_error.items():
                         occ = HistoricalOccurrence(
                             run_id=run.id,
                             timestamp=run_timestamp,
                             commit_message=commit_message,
+                            error_type=error.error_type,
+                            normalized_message=normalize_error_message(error),
+                            attempt=run.attempt,
                         )
                         fps.setdefault(fp, []).append(occ)
                 except (GithubException, httpx.HTTPStatusError) as api_exc:
@@ -232,29 +309,39 @@ def build_history(
                         repo_str,
                         api_exc,
                     )
+                    notices.append(
+                        ReportWarning(
+                            source="history",
+                            message=f"History scan failed for run {run.id}: {api_exc}",
+                        )
+                    )
                     continue
                 except (httpx.TransportError, requests.exceptions.RequestException) as net_exc:
                     # Transient network failure on one historical run — degrade
-                    # this run and keep scanning. fetch_job_log already returns
-                    # None for httpx transport errors, so this mainly covers the
-                    # get_commit_message / get_failed_jobs paths; PyGithub's
-                    # requests session raises its own transport errors (rather
-                    # than wrapping them in GithubException), hence both types.
+                    # this run and keep scanning. Log fetches already return a
+                    # reason; this mainly covers the get_commit_message /
+                    # get_failed_jobs paths. PyGithub's requests session raises
+                    # its own transport errors (rather than wrapping them in
+                    # GithubException), hence both types.
                     logger.warning(
                         "History scan failed for run %d in %s: %s",
                         run.id,
                         repo_str,
                         net_exc,
                     )
+                    notices.append(
+                        ReportWarning(
+                            source="history",
+                            message=f"History scan failed for run {run.id}: {net_exc}",
+                        )
+                    )
                     continue
 
-                # Write back so the next invocation can short-circuit. Half a
-                # run must never be cached: the cache-hit branch above treats
-                # ANY occurrence as a full scan, so a partially persisted run
-                # would never be re-extracted. store_fingerprints persists the
-                # whole set as ONE transaction (commit on success, rollback on
-                # failure). A write failure must not abort the report — log
-                # and move on, the run is still in the current report.
+                # Write back so the next invocation can short-circuit.  A run
+                # with a missing job log is recorded as partial and will be
+                # retried; it must never become a cache hit.  Scan row and
+                # occurrences are written in one transaction.  A write failure
+                # must not abort the report — log and move on.
                 try:
                     cache_db.store_fingerprints(
                         run.id,
@@ -265,10 +352,22 @@ def build_history(
                             fp: (error.error_type, normalize_error_message(error))
                             for fp, error in run_fp_to_error.items()
                         },
+                        attempt=run.attempt,
+                        workflow_file=workflow_file or "",
+                        complete=not failed_job_ids,
+                        failed_job_ids=tuple(failed_job_ids),
                     )
                 except Exception as store_exc:
                     logger.warning(
                         "Cache write failed for run %d: %s", run.id, store_exc
+                    )
+                    notices.append(
+                        ReportWarning(
+                            source="history",
+                            message=(
+                                f"History cache write failed for run {run.id}: {store_exc}"
+                            ),
+                        )
                     )
 
         # matcher reads occs[0]/occs[-1] as first/last seen, so each list must
@@ -281,14 +380,18 @@ def build_history(
             fps,
             total_runs=total,
             failed_runs=failed_runs,
-            recent_total_runs=len(recent),
+            recent_total_runs=len(recent_eligible),
             recent_failed_runs=recent_failed,
+            eligible_runs=len(eligible),
+            recent_eligible_runs=len(recent_eligible),
         )
     except Exception as e:
         # History is auxiliary context — never let it take down the report.
         logger.warning("History analysis failed for run %d: %s", run_info.id, e)
-        # Without --verbose the logger output is invisible, and the renderer's
-        # "(history analysis skipped)" is indistinguishable from a deliberate
-        # --no-history — surface the real reason on stderr.
-        console.print(f"[dim]History analysis failed: {e}[/dim]")
+        notices.append(
+            ReportWarning(
+                source="history",
+                message=f"History analysis failed: {e}",
+            )
+        )
         return None

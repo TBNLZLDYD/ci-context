@@ -10,7 +10,12 @@ from unittest.mock import MagicMock, patch
 import typer
 
 from ci_context.cli.gh import run_command
-from ci_context.models import WorkflowRunInfo
+from ci_context.models import (
+    ErrorExtractionResult,
+    JobLogCoverage,
+    ReportWarning,
+    WorkflowRunInfo,
+)
 
 
 def _make_run_info(conclusion: str | None, status: str = "completed") -> WorkflowRunInfo:
@@ -131,7 +136,10 @@ class TestRunCommandConclusionHandling(unittest.TestCase):
             patch("ci_context.cli.gh.GitHubClient", return_value=mock_client),
             patch("ci_context.cli.gh.get_run", return_value=run_info),
             patch("ci_context.cli.gh.get_failed_jobs", return_value=[]) as mock_jobs,
-            patch("ci_context.cli.gh._extract_errors_from_jobs", return_value=[]),
+            patch(
+                "ci_context.cli.gh._extract_errors_from_jobs",
+                return_value=ErrorExtractionResult(),
+            ),
             patch("ci_context.cli.gh.get_commit_context", return_value=None),
             patch("ci_context.cli.gh._build_history", return_value=None),
             patch("ci_context.cli.gh.render_report") as mock_report,
@@ -169,7 +177,10 @@ class TestRunCommandConclusionHandling(unittest.TestCase):
             patch("ci_context.cli.gh.GitHubClient", return_value=mock_client),
             patch("ci_context.cli.gh.get_run", return_value=run_info),
             patch("ci_context.cli.gh.get_failed_jobs", return_value=[]) as mock_jobs,
-            patch("ci_context.cli.gh._extract_errors_from_jobs", return_value=[]),
+            patch(
+                "ci_context.cli.gh._extract_errors_from_jobs",
+                return_value=ErrorExtractionResult(),
+            ),
             patch("ci_context.cli.gh.get_commit_context", return_value=None),
             patch("ci_context.cli.gh._build_history", return_value=None),
             patch("ci_context.cli.gh.render_report") as mock_report,
@@ -194,6 +205,16 @@ class TestRunCommandConclusionHandling(unittest.TestCase):
         mock_jobs.assert_called_once()
         mock_report.assert_called_once()
 
+    def test_startup_failure_proceeds_to_fetch_jobs(self):
+        """startup_failure is a real failure conclusion and must be analysed."""
+        run_info = _make_run_info(conclusion="startup_failure")
+        console = self._invoke_run_command(run_info)
+        printed = str(console.print.call_args_list)
+        self.assertNotIn("concluded with", printed)
+        self.assertNotIn("still in progress", printed)
+        self.assertIn("failed to start", printed)
+        self.assertIsNone(self._exit_code)
+
     def test_cancelled_prints_concluded_with_cancelled(self):
         """conclusion='cancelled' should print 'concluded with cancelled'."""
         run_info = _make_run_info(conclusion="cancelled")
@@ -217,7 +238,10 @@ class TestRunCommandConclusionHandling(unittest.TestCase):
             patch("ci_context.cli.gh.GitHubClient", return_value=mock_client),
             patch("ci_context.cli.gh.get_run", return_value=run_info),
             patch("ci_context.cli.gh.get_failed_jobs", return_value=[]) as mock_jobs,
-            patch("ci_context.cli.gh._extract_errors_from_jobs", return_value=[]),
+            patch(
+                "ci_context.cli.gh._extract_errors_from_jobs",
+                return_value=ErrorExtractionResult(),
+            ),
             patch("ci_context.cli.gh.get_commit_context", return_value=None),
             patch("ci_context.cli.gh._build_history", return_value=None),
             patch("ci_context.cli.gh.render_report") as mock_report,
@@ -241,6 +265,169 @@ class TestRunCommandConclusionHandling(unittest.TestCase):
 
         mock_jobs.assert_called_once()
         mock_report.assert_called_once()
+
+    def test_attempt_is_passed_to_get_run(self):
+        """The CLI must let get_run decide from the requested attempt's own data."""
+        run_info = _make_run_info(conclusion="failure")
+        run_info.attempt = 1
+        mock_console = MagicMock()
+        mock_client = _make_mock_client()
+
+        with (
+            patch("ci_context.cli.gh.resolve_token", return_value="fake-token"),
+            patch("ci_context.cli.gh.resolve_repo", return_value="owner/repo"),
+            patch("ci_context.cli.gh.GitHubClient", return_value=mock_client),
+            patch("ci_context.cli.gh.get_run", return_value=run_info) as mock_get_run,
+            patch("ci_context.cli.gh.get_failed_jobs", return_value=[]),
+            patch(
+                "ci_context.cli.gh._extract_errors_from_jobs",
+                return_value=ErrorExtractionResult(),
+            ),
+            patch("ci_context.cli.gh.get_commit_context", return_value=None),
+            patch("ci_context.cli.gh._build_history", return_value=None),
+            patch("ci_context.cli.gh.render_report") as mock_report,
+            patch("ci_context.cli.gh.console", mock_console),
+            contextlib.suppress(typer.Exit),
+        ):
+            run_command(
+                ctx=_make_mock_ctx(),
+                run_id=12345,
+                repo=None,
+                attempt=1,
+                force=False,
+                no_history=False,
+                no_pr=False,
+                max_history=30,
+                error_lines=5,
+                json_output=False,
+                no_color=False,
+                token=None,
+            )
+
+        mock_get_run.assert_called_once_with(
+            mock_client, "owner/repo", 12345, attempt=1
+        )
+        mock_report.assert_called_once()
+
+    def test_non_positive_attempt_is_rejected_before_api_calls(self):
+        mock_console = MagicMock()
+        with (
+            patch("ci_context.cli.gh.console", mock_console),
+            self.assertRaises(typer.Exit) as ctx,
+        ):
+            run_command(
+                ctx=_make_mock_ctx(),
+                run_id=12345,
+                repo=None,
+                attempt=0,
+                force=False,
+                no_history=False,
+                no_pr=False,
+                max_history=30,
+                error_lines=5,
+                json_output=False,
+                no_color=False,
+                token=None,
+            )
+        self.assertEqual(ctx.exception.exit_code, 1)
+        self.assertIn("at least 1", str(mock_console.print.call_args_list))
+
+    def test_extraction_warning_is_forwarded_to_report_and_stderr(self):
+        run_info = _make_run_info(conclusion="failure")
+        extraction = ErrorExtractionResult(
+            coverage=JobLogCoverage(
+                total_jobs=2, fetched_jobs=1, failed_job_ids=[2]
+            ),
+            warnings=[ReportWarning(source="job_logs", message="missing log")],
+        )
+        mock_console = MagicMock()
+        mock_client = _make_mock_client()
+        with (
+            patch("ci_context.cli.gh.resolve_token", return_value="fake-token"),
+            patch("ci_context.cli.gh.resolve_repo", return_value="owner/repo"),
+            patch("ci_context.cli.gh.GitHubClient", return_value=mock_client),
+            patch("ci_context.cli.gh.get_run", return_value=run_info),
+            patch("ci_context.cli.gh.get_failed_jobs", return_value=[]),
+            patch(
+                "ci_context.cli.gh._extract_errors_from_jobs",
+                return_value=extraction,
+            ),
+            patch("ci_context.cli.gh.get_commit_context", return_value=None),
+            patch("ci_context.cli.gh._build_history", return_value=None),
+            patch("ci_context.cli.gh.render_json") as mock_render,
+            patch("ci_context.cli.gh.typer.echo"),
+            patch("ci_context.cli.gh.console", mock_console),
+        ):
+            run_command(
+                ctx=_make_mock_ctx(),
+                run_id=12345,
+                repo=None,
+                attempt=None,
+                force=False,
+                no_history=False,
+                no_pr=False,
+                max_history=30,
+                error_lines=5,
+                json_output=True,
+                no_color=False,
+                token=None,
+            )
+
+        report = mock_render.call_args.args[0]
+        self.assertEqual(report.warnings, extraction.warnings)
+        self.assertEqual(report.log_coverage, extraction.coverage)
+        self.assertIn(
+            "Warning [job_logs]: missing log",
+            str(mock_console.print.call_args_list),
+        )
+
+    def test_failed_pr_lookup_does_not_claim_no_pr_exists(self):
+        run_info = _make_run_info(conclusion="failure")
+        run_info.event = "pull_request"
+        mock_console = MagicMock()
+        mock_client = _make_mock_client()
+
+        def fake_find_pr(*args, **kwargs):
+            kwargs["warnings"].append(
+                ReportWarning(source="pr", message="rate limited (HTTP 429)")
+            )
+            return None
+
+        with (
+            patch("ci_context.cli.gh.resolve_token", return_value="fake-token"),
+            patch("ci_context.cli.gh.resolve_repo", return_value="owner/repo"),
+            patch("ci_context.cli.gh.GitHubClient", return_value=mock_client),
+            patch("ci_context.cli.gh.get_run", return_value=run_info),
+            patch("ci_context.cli.gh.get_failed_jobs", return_value=[]),
+            patch(
+                "ci_context.cli.gh._extract_errors_from_jobs",
+                return_value=ErrorExtractionResult(),
+            ),
+            patch("ci_context.cli.gh.get_commit_context", return_value=None),
+            patch("ci_context.cli.gh.find_pr_number", side_effect=fake_find_pr),
+            patch("ci_context.cli.gh._build_history", return_value=None),
+            patch("ci_context.cli.gh.render_json"),
+            patch("ci_context.cli.gh.typer.echo"),
+            patch("ci_context.cli.gh.console", mock_console),
+        ):
+            run_command(
+                ctx=_make_mock_ctx(),
+                run_id=12345,
+                repo=None,
+                attempt=None,
+                force=False,
+                no_history=False,
+                no_pr=False,
+                max_history=30,
+                error_lines=5,
+                json_output=True,
+                no_color=False,
+                token=None,
+            )
+
+        printed = str(mock_console.print.call_args_list)
+        self.assertNotIn("No PR found", printed)
+        self.assertIn("rate limited", printed)
 
 
 if __name__ == "__main__":

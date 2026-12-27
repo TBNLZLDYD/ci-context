@@ -18,7 +18,7 @@ from github.PullRequest import PullRequest as PyGithubPullRequest
 from github.PullRequestReview import PullRequestReview as PyGithubPullRequestReview
 
 from ci_context.github.client import GitHubClient
-from ci_context.models import PRInfo, ReviewComment
+from ci_context.models import PRInfo, ReportWarning, ReviewComment
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +37,13 @@ MAX_PR_BODY_CHARS = 500
 _DECISION_REVIEW_STATES = {"APPROVED", "CHANGES_REQUESTED"}
 
 
-def find_pr_number(client: GitHubClient, owner_repo: str, run_id: int) -> int | None:
+def find_pr_number(
+    client: GitHubClient,
+    owner_repo: str,
+    run_id: int,
+    *,
+    warnings: list[ReportWarning] | None = None,
+) -> int | None:
     """
     Discover the PR number associated with a workflow run, if any.
 
@@ -88,10 +94,24 @@ def find_pr_number(client: GitHubClient, owner_repo: str, run_id: int) -> int | 
         # ValueError: non-int "number" or malformed JSON; TypeError: unexpected
         # payload nesting. All mean "no PR info we can trust" -> None.
         logger.warning("Could not find PR for run %d in %s: %s", run_id, owner_repo, e)
+        if warnings is not None:
+            warnings.append(
+                ReportWarning(
+                    source="pr",
+                    message=f"Could not determine PR for run {run_id}: {e}",
+                )
+            )
         return None
     except Exception as e:
         # Catch-all for anything unforeseen so PR discovery stays best-effort.
         logger.warning("Unexpected error finding PR for run %d in %s: %s", run_id, owner_repo, e)
+        if warnings is not None:
+            warnings.append(
+                ReportWarning(
+                    source="pr",
+                    message=f"Could not determine PR for run {run_id}: {e}",
+                )
+            )
         return None
 
 
@@ -125,7 +145,13 @@ def _extract_associated_pr(client: GitHubClient, url: str) -> int | None:
     return _extract_pr_number(payload[0])
 
 
-def get_pr_context(client: GitHubClient, owner_repo: str, pr_number: int) -> PRInfo:
+def get_pr_context(
+    client: GitHubClient,
+    owner_repo: str,
+    pr_number: int,
+    *,
+    warnings: list[ReportWarning] | None = None,
+) -> PRInfo:
     """
     Get a pull request's context (title, author, status, reviews, body).
 
@@ -164,6 +190,13 @@ def get_pr_context(client: GitHubClient, owner_repo: str, pr_number: int) -> PRI
         # the whole diagnosis — return a stub keeping the number so the report
         # can still reference which PR we tried to inspect.
         logger.warning("Could not fetch PR %d in %s: %s", pr_number, owner_repo, e)
+        if warnings is not None:
+            warnings.append(
+                ReportWarning(
+                    source="pr",
+                    message=f"Could not fetch PR #{pr_number} in {owner_repo}: {e}",
+                )
+            )
         return PRInfo(
             number=pr_number,
             title="",

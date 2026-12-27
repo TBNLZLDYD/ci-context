@@ -65,3 +65,14 @@ class RunNotFoundError(CIContextError):
         self.repo = repo
         self.message = f"Run {run_id} not found in {repo}"
         super().__init__(self.message)
+
+
+class AttemptNotFoundError(CIContextError):
+    """A requested workflow-run attempt does not exist."""
+
+    def __init__(self, run_id: int, attempt: int, repo: str) -> None:
+        self.run_id = run_id
+        self.attempt = attempt
+        self.repo = repo
+        self.message = f"Run {run_id} in {repo} has no attempt {attempt}"
+        super().__init__(self.message)

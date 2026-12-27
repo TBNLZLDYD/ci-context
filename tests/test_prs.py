@@ -187,13 +187,16 @@ class TestGetPRContext(unittest.TestCase):
         """Should return stub PRInfo and not raise when get_pull fails."""
         client = self._make_client()
         client.get_repo.return_value.get_pull.side_effect = RuntimeError("boom")
+        warnings: list = []
 
-        result = get_pr_context(client, "owner/repo", 42)
+        result = get_pr_context(client, "owner/repo", 42, warnings=warnings)
 
         self.assertEqual(
             result,
             PRInfo(number=42, title="", author="", status="unknown", review_state="pending"),
         )
+        self.assertEqual(warnings[0].source, "pr")
+        self.assertIn("boom", warnings[0].message)
 
     def test_pr_body_none_yields_empty_snippet(self):
         """Should yield an empty body_snippet when the PR body is None."""
@@ -327,7 +330,12 @@ class TestFindPrNumber(unittest.TestCase):
             }
         )
 
-        self.assertIsNone(find_pr_number(client, "owner/repo", 123))
+        warnings: list = []
+        self.assertIsNone(
+            find_pr_number(client, "owner/repo", 123, warnings=warnings)
+        )
+        self.assertEqual(warnings[0].source, "pr")
+        self.assertIn("non-200", warnings[0].message)
 
     def test_missing_head_sha_skips_fallback(self):
         """No head_sha in the run payload => give up, do not query half a URL."""

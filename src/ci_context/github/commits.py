@@ -11,11 +11,12 @@ renderers share one source of truth.
 from __future__ import annotations
 
 import logging
+from itertools import islice
 
 from github.Commit import Commit as PyGithubCommit
 
 from ci_context.github.client import GitHubClient
-from ci_context.models import ChangedFile, CommitInfo
+from ci_context.models import ChangedFile, CommitInfo, ReportWarning
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,13 @@ logger = logging.getLogger(__name__)
 MAX_CHANGED_FILES = 50
 
 
-def get_commit_context(client: GitHubClient, owner_repo: str, sha: str) -> CommitInfo:
+def get_commit_context(
+    client: GitHubClient,
+    owner_repo: str,
+    sha: str,
+    *,
+    warnings: list[ReportWarning] | None = None,
+) -> CommitInfo:
     """
     Get a commit's context (message, author, changed-file diff summary).
 
@@ -39,39 +46,45 @@ def get_commit_context(client: GitHubClient, owner_repo: str, sha: str) -> Commi
         CommitInfo dataclass
 
     A per-resource fetch failure (the requested commit is unknown, rate-limited,
-    or the network fails) is caught and degrades to a stub CommitInfo that keeps
-    the requested sha so the report can still reference the commit. A
-    repository-level failure (client.get_repo: bad auth, repo not found) is NOT
-    caught here and propagates to the caller — by design, so auth/not-found
-    errors surface clearly instead of being silently stubbed.
+    the network fails, or a later changed-files page cannot be read) degrades
+    to a stub CommitInfo and appends a warning when a list was supplied. A
+    repository-level failure (client.get_repo) is NOT caught here and
+    propagates so auth/not-found errors surface clearly.
     """
     repo = client.get_repo(owner_repo)
     try:
         commit: PyGithubCommit = repo.get_commit(sha)
+        # commit.files is a PaginatedList in PyGithub 2.9: only consume the
+        # pages needed for MAX_CHANGED_FILES, not the whole list.
+        changed_files = [
+            ChangedFile(path=f.filename, additions=f.additions, deletions=f.deletions)
+            for f in islice(commit.files, MAX_CHANGED_FILES)
+        ]
+        return CommitInfo(
+            sha=commit.sha or sha,
+            message=commit.commit.message or "",
+            author=commit.commit.author.name or "",
+            changed_files=changed_files,
+        )
     except Exception as e:
-        # A failed fetch (404 unknown sha, rate limit, network) must not abort
-        # the whole diagnosis — return a stub keeping the sha so the report can
-        # still reference which commit we tried to inspect.
         logger.warning("Could not fetch commit %s in %s: %s", sha, owner_repo, e)
+        if warnings is not None:
+            warnings.append(
+                ReportWarning(
+                    source="commit",
+                    message=f"Could not fetch commit {sha} in {owner_repo}: {e}",
+                )
+            )
         return CommitInfo(sha=sha, message="", author="")
 
-    # commit.files is a lazy PaginatedList whose first page (up to 300) is
-    # already in memory from the get_commit response, so slicing to the cap
-    # costs no additional network requests.
-    changed_files = [
-        ChangedFile(path=f.filename, additions=f.additions, deletions=f.deletions)
-        for f in commit.files
-    ][:MAX_CHANGED_FILES]
 
-    return CommitInfo(
-        sha=commit.sha or sha,
-        message=commit.commit.message or "",
-        author=commit.commit.author.name or "",
-        changed_files=changed_files,
-    )
-
-
-def get_commit_message(client: GitHubClient, owner_repo: str, sha: str) -> str:
+def get_commit_message(
+    client: GitHubClient,
+    owner_repo: str,
+    sha: str,
+    *,
+    warnings: list[ReportWarning] | None = None,
+) -> str:
     """
     Return the first line of a commit message (lightweight history metadata).
 
@@ -90,6 +103,16 @@ def get_commit_message(client: GitHubClient, owner_repo: str, sha: str) -> str:
         # A missing commit (force-pushed history, deleted branch) must not abort
         # the history scan — an empty message only weakens the pattern hint.
         logger.warning("Could not fetch commit message for %s in %s: %s", sha, owner_repo, e)
+        if warnings is not None:
+            warnings.append(
+                ReportWarning(
+                    source="history",
+                    message=(
+                        f"Could not fetch the commit message for {sha} in "
+                        f"{owner_repo}: {e}"
+                    ),
+                )
+            )
         return ""
     first_line = message.splitlines()[0] if message.splitlines() else ""
     return first_line

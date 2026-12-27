@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from ci_context.analysis.fingerprint import compute_fingerprint
+from ci_context.analysis.fingerprint import compute_fingerprint, normalize_error_message
 from ci_context.analysis.matcher import (
     HistoricalOccurrence,
     build_history_report,
@@ -33,9 +33,20 @@ def _occ(
     run_id: int,
     ts: str = "2025-01-01T00:00:00Z",
     msg: str = "fix bug",
+    *,
+    error_type: str = "",
+    normalized_message: str = "",
+    attempt: int = 1,
 ) -> HistoricalOccurrence:
     """Shorthand to create a HistoricalOccurrence."""
-    return HistoricalOccurrence(run_id=run_id, timestamp=ts, commit_message=msg)
+    return HistoricalOccurrence(
+        run_id=run_id,
+        timestamp=ts,
+        commit_message=msg,
+        error_type=error_type,
+        normalized_message=normalized_message,
+        attempt=attempt,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -128,6 +139,20 @@ class TestMatchErrors(unittest.TestCase):
         results = match_errors([err], hist)
         self.assertEqual(results[0].related_runs, [100, 105])
 
+    def test_related_runs_deduplicated_across_attempts(self) -> None:
+        """One run with two stored attempts is still one related run."""
+        err = _error(message="division by zero")
+        fp = compute_fingerprint(err)
+        hist: dict[str, list[HistoricalOccurrence]] = {
+            fp: [
+                _occ(100, "2025-01-01T00:00:00Z", attempt=1),
+                _occ(100, "2025-01-02T00:00:00Z", attempt=2),
+            ],
+        }
+        results = match_errors([err], hist)
+        self.assertEqual(results[0].related_runs, [100])
+        self.assertEqual(results[0].occurrence_count, 3)
+
     def test_exact_match_first_last_seen(self) -> None:
         """first_seen/last_seen come from historical occurrences."""
         err = _error(message="division by zero")
@@ -143,39 +168,59 @@ class TestMatchErrors(unittest.TestCase):
         self.assertEqual(results[0].first_seen, "2025-01-01T10:00:00Z")
         self.assertEqual(results[0].last_seen, "2025-01-05T20:00:00Z")
 
-    def test_similar_match(self) -> None:
-        """Fingerprint not in history but Levenshtein > 0.8 -> 'similar'."""
-        # We need two errors whose fingerprints differ by at most 3 of 16 chars
-        # (similarity > 0.8 = distance < 3.2).  Build errors that produce
-        # close fingerprints by using nearly-identical messages.
-        err_current = _error(message="ImportError: cannot import name 'Foo'")
-        err_hist = _error(message="ImportError: cannot import name 'Bar'")
-
-        fp_hist = compute_fingerprint(err_hist)
+    def test_similar_match_compares_normalized_messages(self) -> None:
+        """Nearly identical same-type messages match even though hashes differ."""
+        current = _error("ModuleNotFoundError", "No module named 'requests'")
+        historical = _error("ModuleNotFoundError", "No module named 'request'")
+        fp_current = compute_fingerprint(current)
+        fp_hist = compute_fingerprint(historical)
+        self.assertNotEqual(fp_current, fp_hist)
         hist: dict[str, list[HistoricalOccurrence]] = {
-            fp_hist: [_occ(100, "2025-01-01T00:00:00Z")],
+            fp_hist: [
+                _occ(
+                    100,
+                    "2025-01-01T00:00:00Z",
+                    error_type=historical.error_type,
+                    normalized_message=normalize_error_message(historical),
+                )
+            ],
         }
 
-        results = match_errors([err_current], hist)
-        # The fingerprints may or may not be similar enough depending on SHA-256
-        # hashing, so we verify the logic path by checking that the result is
-        # one of the three valid types.
-        self.assertIn(results[0].match_type, {"exact", "similar", "new"})
-
-    def test_similar_match_guaranteed(self) -> None:
-        """Force a similar match by injecting a fingerprint that differs by 1 char."""
-        err = _error(message="some unique error xyz")
-        fp = compute_fingerprint(err)
-        # Create a fingerprint that differs by exactly 1 character
-        fp_similar = fp[:-1] + ("0" if fp[-1] != "0" else "1")
-        hist: dict[str, list[HistoricalOccurrence]] = {
-            fp_similar: [_occ(100, "2025-01-01T00:00:00Z")],
-        }
-
-        results = match_errors([err], hist)
+        results = match_errors([current], hist)
         self.assertEqual(results[0].match_type, "similar")
         self.assertEqual(results[0].occurrence_count, 2)
         self.assertEqual(results[0].related_runs, [100])
+
+    def test_unrelated_message_same_type_is_new(self) -> None:
+        """Same error_type alone is not enough; the normalized messages must match."""
+        current = _error("ModuleNotFoundError", "No module named 'requests'")
+        historical = _error("ModuleNotFoundError", "No module named 'numpy'")
+        hist: dict[str, list[HistoricalOccurrence]] = {
+            compute_fingerprint(historical): [
+                _occ(
+                    100,
+                    error_type=historical.error_type,
+                    normalized_message=normalize_error_message(historical),
+                )
+            ],
+        }
+        results = match_errors([current], hist)
+        self.assertEqual(results[0].match_type, "new")
+
+    def test_identical_message_with_different_error_type_is_new(self) -> None:
+        """Similarity is scoped to one error_type so different tools never mix."""
+        current = _error("Python Traceback", "identical detail")
+        hist: dict[str, list[HistoricalOccurrence]] = {
+            compute_fingerprint(_error("npm ERR!", "identical detail")): [
+                _occ(
+                    100,
+                    error_type="npm ERR!",
+                    normalized_message="identical detail",
+                )
+            ],
+        }
+        results = match_errors([current], hist)
+        self.assertEqual(results[0].match_type, "new")
 
     def test_new_error(self) -> None:
         """No match at all -> match_type='new'."""
@@ -370,6 +415,23 @@ class TestBuildHistoryReport(unittest.TestCase):
             recent_failed_runs=0,
         )
         self.assertEqual(report.total_runs_analyzed, 42)
+
+    def test_eligible_run_counts_are_passed_through(self) -> None:
+        report = build_history_report(
+            current_errors=[],
+            historical_fingerprints={},
+            total_runs=10,
+            failed_runs=4,
+            recent_total_runs=4,
+            recent_failed_runs=2,
+            eligible_runs=7,
+            recent_eligible_runs=4,
+        )
+        self.assertEqual(report.eligible_runs, 7)
+        self.assertEqual(report.recent_eligible_runs, 4)
+        # 4 failures / 7 eligible runs, not 4 / 10 total analyzed.
+        self.assertEqual(report.failure_rate, "57%")
+        self.assertEqual(report.recent_failure_rate, "50%")
 
 
 # ---------------------------------------------------------------------------

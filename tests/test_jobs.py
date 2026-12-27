@@ -5,7 +5,19 @@ from unittest.mock import MagicMock
 
 import httpx
 
-from ci_context.github.jobs import JobInfo, StepInfo, fetch_job_log, get_failed_jobs
+from ci_context.github.jobs import (
+    FAILURE_CONCLUSIONS,
+    JobInfo,
+    StepInfo,
+    fetch_job_log,
+    fetch_job_log_result,
+    get_failed_jobs,
+)
+
+
+class TestFailureConclusions(unittest.TestCase):
+    def test_startup_failure_is_a_failure(self) -> None:
+        self.assertIn("startup_failure", FAILURE_CONCLUSIONS)
 
 
 class TestFetchJobLog(unittest.TestCase):
@@ -177,6 +189,21 @@ class TestFetchJobLog(unittest.TestCase):
         result = fetch_job_log(client, "owner/repo", 42)
         self.assertEqual(result, "redirected log content")
 
+    def test_failed_result_keeps_reason(self) -> None:
+        """Callers need to know why a log is missing, not just receive None."""
+        client = self._make_client()
+        mock_response = MagicMock()
+        mock_response.status_code = 404
+        mock_response.raise_for_status.side_effect = self._make_httpx_error(404, "Not Found")
+        client.get.return_value = mock_response
+
+        result = fetch_job_log_result(client, "owner/repo", 42)
+
+        self.assertIsNone(result.text)
+        self.assertIsNotNone(result.error)
+        self.assertIn("404", result.error or "")
+        self.assertIn("expired", result.error or "")
+
 
 class TestGetFailedJobs(unittest.TestCase):
     """Test get_failed_jobs filtering."""
@@ -241,6 +268,67 @@ class TestGetFailedJobs(unittest.TestCase):
         result = get_failed_jobs(client, "owner/repo", 123)
         self.assertEqual(len(result), 1)
         self.assertEqual(result[0].name, "build")
+
+    def test_attempt_jobs_are_paginated(self) -> None:
+        """A specified attempt must read every page of its jobs endpoint."""
+        client = MagicMock()
+        first_page = {
+            "total_count": 102,
+            "jobs": [
+                {"id": i, "name": f"job-{i}", "conclusion": "failure"}
+                for i in range(1, 101)
+            ],
+        }
+        second_page = {
+            "total_count": 102,
+            "jobs": [
+                {"id": 101, "name": "job-101", "conclusion": "failure"},
+                {"id": 102, "name": "job-102", "conclusion": "success"},
+            ],
+        }
+        responses = []
+        for payload in (first_page, second_page):
+            response = MagicMock()
+            response.json.return_value = payload
+            response.raise_for_status.return_value = None
+            responses.append(response)
+        client.get.side_effect = responses
+
+        jobs = get_failed_jobs(client, "owner/repo", 123, attempt=2)
+
+        self.assertEqual(len(jobs), 101)
+        self.assertEqual(jobs[-1].id, 101)
+        calls = [call.args[0] for call in client.get.call_args_list]
+        self.assertEqual(len(calls), 2)
+        self.assertIn("per_page=100&page=1", calls[0])
+        self.assertIn("per_page=100&page=2", calls[1])
+        self.assertIn("/attempts/2/jobs", calls[0])
+        client.get_repo.assert_not_called()
+
+    def test_attempt_404_is_not_replaced_by_latest_jobs(self):
+        """A failed attempt lookup must raise, never fall back to latest jobs."""
+        client = MagicMock()
+        request = MagicMock()
+        response = MagicMock()
+        response.status_code = 404
+        client.get.side_effect = httpx.HTTPStatusError(
+            "Not Found", request=request, response=response
+        )
+
+        with self.assertRaises(httpx.HTTPStatusError):
+            get_failed_jobs(client, "owner/repo", 123, attempt=99)
+        client.get_repo.assert_not_called()
+
+    def test_attempt_jobs_malformed_payload_raises(self):
+        """Malformed attempt payloads must not be silently treated as no jobs."""
+        client = MagicMock()
+        response = MagicMock()
+        response.json.return_value = {"unexpected": []}
+        response.raise_for_status.return_value = None
+        client.get.return_value = response
+
+        with self.assertRaisesRegex(ValueError, "jobs"):
+            get_failed_jobs(client, "owner/repo", 123, attempt=1)
 
 
 class TestJobInfo(unittest.TestCase):

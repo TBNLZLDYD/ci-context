@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sqlite3
 import tempfile
 import unittest
 from collections.abc import Iterator
@@ -28,10 +29,12 @@ from unittest.mock import patch
 from ci_context.analysis.fingerprint import compute_fingerprint
 from ci_context.analysis.matcher import HistoricalOccurrence, match_errors
 from ci_context.cache.db import (
+    CACHE_SCHEMA_VERSION,
     CACHE_TTL_DAYS,
     CacheStats,
     cache_path,
     clear,
+    get_complete_scan_keys,
     get_connection,
     get_fingerprint_occurrences,
     get_run_metadata,
@@ -39,6 +42,7 @@ from ci_context.cache.db import (
     purge_expired,
     stats,
     store_fingerprint,
+    store_fingerprints,
     store_run_metadata,
 )
 from ci_context.models import ExtractedError, WorkflowRunInfo
@@ -78,6 +82,29 @@ def _error(
     message: str = "division by zero", error_type: str = "Python Traceback"
 ) -> ExtractedError:
     return ExtractedError(error_type=error_type, message=message)
+
+
+def _store_complete(
+    fingerprint: str,
+    error_type: str,
+    normalized_message: str,
+    run_id: int,
+    repo: str,
+    commit_message: str,
+    timestamp: str,
+    *,
+    attempt: int = 1,
+) -> None:
+    """Seed one complete scan containing exactly this fingerprint."""
+    store_fingerprints(
+        run_id,
+        repo,
+        commit_message,
+        timestamp,
+        {fingerprint: (error_type, normalized_message)},
+        attempt=attempt,
+        complete=True,
+    )
 
 
 @contextlib.contextmanager
@@ -202,7 +229,13 @@ class TestInitDb(unittest.TestCase):
             }
         self.assertEqual(
             tables,
-            {"fingerprints", "fingerprint_occurrences", "run_metadata", "sqlite_sequence"},
+            {
+                "fingerprints",
+                "fingerprint_occurrences",
+                "history_scans",
+                "run_metadata",
+                "sqlite_sequence",
+            },
         )
 
     def test_creates_expected_indexes(self) -> None:
@@ -214,7 +247,8 @@ class TestInitDb(unittest.TestCase):
                 ).fetchall()
             }
         self.assertIn("idx_occurrences_fp", indexes)
-        self.assertIn("idx_occurrences_repo_created", indexes)
+        self.assertIn("idx_occurrences_repo_run", indexes)
+        self.assertIn("idx_scans_repo_scanned", indexes)
 
     def test_occurrence_unique_index_covers_run_fp_repo(self) -> None:
         # The schema must forbid two occurrence rows for the same
@@ -234,7 +268,7 @@ class TestInitDb(unittest.TestCase):
             cols = {
                 row[2] for row in conn.execute(f"PRAGMA index_info('{name}')").fetchall()
             }
-        self.assertEqual(cols, {"fingerprint", "run_id", "repo"})
+        self.assertEqual(cols, {"fingerprint", "run_id", "attempt", "repo"})
 
     def test_idempotent(self) -> None:
         # Running init_db twice in a row should not raise and should keep
@@ -245,8 +279,8 @@ class TestInitDb(unittest.TestCase):
             count = conn.execute(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type='table'"
             ).fetchone()[0]
-        # 3 application tables + sqlite_sequence = 4
-        self.assertEqual(count, 4)
+        # 4 application tables + sqlite_sequence = 5
+        self.assertEqual(count, 5)
 
     def test_creates_parent_directory(self) -> None:
         # Aim cache_path() at a path whose parent does not yet exist, then
@@ -276,6 +310,72 @@ class TestInitDb(unittest.TestCase):
 
             shutil.rmtree(target_dir)
 
+# ---------------------------------------------------------------------------
+# TestSchemaUpgrade
+# ---------------------------------------------------------------------------
+
+
+class TestSchemaUpgrade(unittest.TestCase):
+    """An old cache schema is dropped and rebuilt instead of half-migrated."""
+
+    def test_old_version_is_rebuilt(self) -> None:
+        cm = _temp_cache_dir()
+        cm.__enter__()
+        self.addCleanup(cm.__exit__, None, None, None)
+        path = cache_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(path)
+        try:
+            conn.executescript(
+                """
+                CREATE TABLE fingerprints (
+                    fingerprint TEXT PRIMARY KEY,
+                    error_type TEXT NOT NULL,
+                    normalized_message TEXT NOT NULL,
+                    first_seen_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE fingerprint_occurrences (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    fingerprint TEXT NOT NULL,
+                    run_id INTEGER NOT NULL,
+                    repo TEXT NOT NULL,
+                    commit_message TEXT NOT NULL,
+                    timestamp TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(fingerprint, run_id, repo)
+                );
+                CREATE TABLE run_metadata (
+                    run_id INTEGER NOT NULL,
+                    repo TEXT NOT NULL,
+                    data_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    PRIMARY KEY (run_id, repo)
+                );
+                INSERT INTO fingerprints VALUES
+                    ('old', 'T', 'old message', 'x', 'x', 'x');
+                PRAGMA user_version = 0;
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        with get_connection() as conn:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            tables = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                ).fetchall()
+            }
+            old_count = conn.execute("SELECT COUNT(*) FROM fingerprints").fetchone()[0]
+
+        self.assertEqual(version, CACHE_SCHEMA_VERSION)
+        self.assertIn("history_scans", tables)
+        self.assertEqual(old_count, 0)
+
 
 # ---------------------------------------------------------------------------
 # TestStoreAndGetFingerprint
@@ -300,7 +400,7 @@ class TestStoreAndGetFingerprint(unittest.TestCase):
         err = _error("division by zero")
         fp = compute_fingerprint(err)
 
-        store_fingerprint(
+        _store_complete(
             fingerprint=fp,
             error_type=err.error_type,
             normalized_message=err.message,
@@ -315,6 +415,9 @@ class TestStoreAndGetFingerprint(unittest.TestCase):
         self.assertEqual(len(result[fp]), 1)
         occ = result[fp][0]
         self.assertEqual(occ.run_id, 100)
+        self.assertEqual(occ.attempt, 1)
+        self.assertEqual(occ.error_type, "Python Traceback")
+        self.assertEqual(occ.normalized_message, "division by zero")
         self.assertEqual(occ.commit_message, "fix bug")
         self.assertEqual(occ.timestamp, "2025-01-01T00:00:00Z")
 
@@ -324,7 +427,7 @@ class TestStoreAndGetFingerprint(unittest.TestCase):
         err = _error("division by zero")
         fp = compute_fingerprint(err)
 
-        store_fingerprint(
+        _store_complete(
             fingerprint=fp,
             error_type=err.error_type,
             normalized_message=err.message,
@@ -333,7 +436,7 @@ class TestStoreAndGetFingerprint(unittest.TestCase):
             commit_message="first",
             timestamp="2025-01-01T00:00:00Z",
         )
-        store_fingerprint(
+        _store_complete(
             fingerprint=fp,
             error_type=err.error_type,
             normalized_message=err.message,
@@ -355,7 +458,7 @@ class TestStoreAndGetFingerprint(unittest.TestCase):
         fp = compute_fingerprint(err)
 
         for _ in range(2):
-            store_fingerprint(
+            _store_complete(
                 fingerprint=fp,
                 error_type=err.error_type,
                 normalized_message=err.message,
@@ -383,7 +486,7 @@ class TestStoreAndGetFingerprint(unittest.TestCase):
         fp = compute_fingerprint(err)
 
         for run_id in (200, 201):
-            store_fingerprint(
+            _store_complete(
                 fingerprint=fp,
                 error_type=err.error_type,
                 normalized_message=err.message,
@@ -406,7 +509,7 @@ class TestStoreAndGetFingerprint(unittest.TestCase):
         err = _error("shared error")
         fp = compute_fingerprint(err)
 
-        store_fingerprint(
+        _store_complete(
             fingerprint=fp,
             error_type=err.error_type,
             normalized_message=err.message,
@@ -415,7 +518,7 @@ class TestStoreAndGetFingerprint(unittest.TestCase):
             commit_message="x",
             timestamp="2025-01-01T00:00:00Z",
         )
-        store_fingerprint(
+        _store_complete(
             fingerprint=fp,
             error_type=err.error_type,
             normalized_message=err.message,
@@ -441,7 +544,7 @@ class TestStoreAndGetFingerprint(unittest.TestCase):
             (fp1, e1, 10),
             (fp2, e2, 11),
         ):
-            store_fingerprint(
+            _store_complete(
                 fingerprint=fp,
                 error_type=err.error_type,
                 normalized_message=err.message,
@@ -465,7 +568,7 @@ class TestStoreAndGetFingerprint(unittest.TestCase):
             (31, "2025-01-01T00:00:00Z"),
             (32, "2025-02-01T00:00:00Z"),
         ]:
-            store_fingerprint(
+            _store_complete(
                 fingerprint=fp,
                 error_type=err.error_type,
                 normalized_message=err.message,
@@ -484,13 +587,13 @@ class TestStoreAndGetFingerprint(unittest.TestCase):
         # matcher's "scan all known fingerprints" path).
         e1 = _error("alpha")
         e2 = _error("beta")
-        for err in (e1, e2):
+        for run_id, err in enumerate((e1, e2), start=1):
             fp = compute_fingerprint(err)
-            store_fingerprint(
+            _store_complete(
                 fingerprint=fp,
                 error_type=err.error_type,
                 normalized_message=err.message,
-                run_id=1,
+                run_id=run_id,
                 repo=_DEFAULT_REPO,
                 commit_message="m",
                 timestamp="2025-01-01T00:00:00Z",
@@ -498,6 +601,242 @@ class TestStoreAndGetFingerprint(unittest.TestCase):
 
         all_result = get_fingerprint_occurrences()
         self.assertEqual(len(all_result), 2)
+
+    def test_single_occurrence_store_is_additive_and_not_a_complete_scan(self) -> None:
+        """Low-level single writes must keep other rows and not fake completion."""
+        first = _error("first")
+        second = _error("second")
+        fp1, fp2 = compute_fingerprint(first), compute_fingerprint(second)
+        for fp, err in ((fp1, first), (fp2, second)):
+            store_fingerprint(
+                fingerprint=fp,
+                error_type=err.error_type,
+                normalized_message=err.message,
+                run_id=777,
+                repo=_DEFAULT_REPO,
+                commit_message="m",
+                timestamp="2025-01-01T00:00:00Z",
+            )
+
+        with get_connection() as conn:
+            stored = conn.execute(
+                "SELECT COUNT(*) FROM fingerprint_occurrences WHERE run_id = 777"
+            ).fetchone()[0]
+        self.assertEqual(stored, 2)
+        self.assertEqual(get_complete_scan_keys(_DEFAULT_REPO), set())
+        self.assertEqual(get_fingerprint_occurrences(repo=_DEFAULT_REPO), {})
+
+        _store_complete(
+            fingerprint=fp1,
+            error_type=first.error_type,
+            normalized_message=first.message,
+            run_id=777,
+            repo=_DEFAULT_REPO,
+            commit_message="m",
+            timestamp="2025-01-01T00:00:00Z",
+        )
+        result = get_fingerprint_occurrences(repo=_DEFAULT_REPO)
+        self.assertIn(fp1, result)
+
+    def test_complete_scan_replaces_previous_occurrences(self) -> None:
+        """Rescanning an attempt must not leave stale fingerprints behind."""
+        first = _error("first")
+        second = _error("second")
+        fp1, fp2 = compute_fingerprint(first), compute_fingerprint(second)
+        store_fingerprints(
+            778,
+            _DEFAULT_REPO,
+            "m",
+            "2025-01-01T00:00:00Z",
+            {fp1: (first.error_type, first.message)},
+            attempt=1,
+            complete=True,
+        )
+        store_fingerprints(
+            778,
+            _DEFAULT_REPO,
+            "m",
+            "2025-01-02T00:00:00Z",
+            {fp2: (second.error_type, second.message)},
+            attempt=1,
+            complete=True,
+        )
+
+        result = get_fingerprint_occurrences(repo=_DEFAULT_REPO)
+        self.assertNotIn(fp1, result)
+        self.assertIn(fp2, result)
+
+    def test_empty_fingerprint_filter_returns_nothing(self) -> None:
+        """An empty allow-list means no fingerprints, not "no filter"."""
+        err = _error("alpha")
+        _store_complete(
+            fingerprint=compute_fingerprint(err),
+            error_type=err.error_type,
+            normalized_message=err.message,
+            run_id=1,
+            repo=_DEFAULT_REPO,
+            commit_message="m",
+            timestamp="2025-01-01T00:00:00Z",
+        )
+        self.assertEqual(
+            get_fingerprint_occurrences(repo=_DEFAULT_REPO, fingerprints=[]), {}
+        )
+
+    def test_attempt_is_part_of_the_cache_key(self) -> None:
+        """A rerun attempt must not overwrite or reuse the previous attempt."""
+        first = _error("first failure")
+        second = _error("second failure")
+        fp1, fp2 = compute_fingerprint(first), compute_fingerprint(second)
+        store_fingerprints(
+            88,
+            _DEFAULT_REPO,
+            "attempt one",
+            "2025-01-01T00:00:00Z",
+            {fp1: (first.error_type, first.message)},
+            attempt=1,
+            workflow_file="ci.yml",
+            complete=True,
+        )
+        store_fingerprints(
+            88,
+            _DEFAULT_REPO,
+            "attempt two",
+            "2025-01-02T00:00:00Z",
+            {fp2: (second.error_type, second.message)},
+            attempt=2,
+            workflow_file="ci.yml",
+            complete=True,
+        )
+
+        result = get_fingerprint_occurrences(repo=_DEFAULT_REPO)
+        self.assertEqual(result[fp1][0].attempt, 1)
+        self.assertEqual(result[fp2][0].attempt, 2)
+        self.assertEqual(
+            get_complete_scan_keys(_DEFAULT_REPO), {(88, 1), (88, 2)}
+        )
+
+    def test_zero_error_complete_scan_is_cached(self) -> None:
+        """A complete scan with no errors must still be a cache hit next time."""
+        store_fingerprints(
+            55,
+            _DEFAULT_REPO,
+            "clean failure",
+            "2025-01-01T00:00:00Z",
+            {},
+            attempt=2,
+            workflow_file="ci.yml",
+            complete=True,
+        )
+
+        self.assertEqual(get_complete_scan_keys(_DEFAULT_REPO), {(55, 2)})
+        self.assertEqual(get_fingerprint_occurrences(repo=_DEFAULT_REPO), {})
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT status, error_count FROM history_scans "
+                "WHERE repo = ? AND run_id = 55 AND attempt = 2",
+                (_DEFAULT_REPO,),
+            ).fetchone()
+        self.assertEqual(row, ("complete", 0))
+
+    def test_partial_scan_is_never_a_cache_hit(self) -> None:
+        """One missing job log means the attempt must be scanned again next time."""
+        err = _error("partial error")
+        fp = compute_fingerprint(err)
+        store_fingerprints(
+            56,
+            _DEFAULT_REPO,
+            "partial",
+            "2025-01-01T00:00:00Z",
+            {fp: (err.error_type, err.message)},
+            attempt=1,
+            workflow_file="ci.yml",
+            complete=False,
+            failed_job_ids=(17, 18),
+        )
+
+        self.assertEqual(get_complete_scan_keys(_DEFAULT_REPO), set())
+        self.assertEqual(get_fingerprint_occurrences(repo=_DEFAULT_REPO), {})
+        with get_connection() as conn:
+            row = conn.execute(
+                "SELECT status, failed_job_ids, error_count FROM history_scans "
+                "WHERE repo = ? AND run_id = 56 AND attempt = 1",
+                (_DEFAULT_REPO,),
+            ).fetchone()
+        self.assertEqual(row[0], "partial")
+        self.assertEqual(json.loads(row[1]), [17, 18])
+        self.assertEqual(row[2], 1)
+
+    def test_partial_scan_hides_and_purges_old_occurrences(self) -> None:
+        """A later partial scan must not leave an older complete result visible."""
+        err = _error("previous result")
+        fp = compute_fingerprint(err)
+        _store_complete(
+            fingerprint=fp,
+            error_type=err.error_type,
+            normalized_message=err.message,
+            run_id=58,
+            repo=_DEFAULT_REPO,
+            commit_message="m",
+            timestamp="2025-01-01T00:00:00Z",
+        )
+        store_fingerprints(
+            58,
+            _DEFAULT_REPO,
+            "m",
+            "2025-01-01T00:00:00Z",
+            {},
+            attempt=1,
+            complete=False,
+            failed_job_ids=(17,),
+        )
+        self.assertEqual(get_fingerprint_occurrences(repo=_DEFAULT_REPO), {})
+
+        removed = purge_expired()
+        self.assertGreaterEqual(removed, 1)
+        with get_connection() as conn:
+            occurrence_count = conn.execute(
+                "SELECT COUNT(*) FROM fingerprint_occurrences"
+            ).fetchone()[0]
+            scan_count = conn.execute(
+                "SELECT COUNT(*) FROM history_scans"
+            ).fetchone()[0]
+        self.assertEqual(occurrence_count, 0)
+        self.assertEqual(scan_count, 1)
+
+    def test_expired_occurrences_recover_after_rescan(self) -> None:
+        """The old TTL bug permanently hid occurrences after a re-store."""
+        err = _error("expires and returns")
+        fp = compute_fingerprint(err)
+        _store_complete(
+            fingerprint=fp,
+            error_type=err.error_type,
+            normalized_message=err.message,
+            run_id=57,
+            repo=_DEFAULT_REPO,
+            commit_message="m",
+            timestamp="2025-01-01T00:00:00Z",
+        )
+        with get_connection() as conn, conn:
+            conn.execute(
+                "UPDATE history_scans SET scanned_at = datetime('now', '-8 days') "
+                "WHERE run_id = 57"
+            )
+        self.assertEqual(get_complete_scan_keys(_DEFAULT_REPO), set())
+        self.assertEqual(get_fingerprint_occurrences(repo=_DEFAULT_REPO), {})
+
+        _store_complete(
+            fingerprint=fp,
+            error_type=err.error_type,
+            normalized_message=err.message,
+            run_id=57,
+            repo=_DEFAULT_REPO,
+            commit_message="m",
+            timestamp="2025-01-01T00:00:00Z",
+        )
+
+        result = get_fingerprint_occurrences(repo=_DEFAULT_REPO)
+        self.assertIn(fp, result)
+        self.assertEqual(get_complete_scan_keys(_DEFAULT_REPO), {(57, 1)})
 
 
 # ---------------------------------------------------------------------------
@@ -599,7 +938,7 @@ class TestTtl(unittest.TestCase):
         err = _error("stale")
         fp = compute_fingerprint(err)
 
-        store_fingerprint(
+        _store_complete(
             fingerprint=fp,
             error_type=err.error_type,
             normalized_message=err.message,
@@ -609,17 +948,11 @@ class TestTtl(unittest.TestCase):
             timestamp="2024-01-01T00:00:00Z",
         )
 
-        # Rewind the created_at column to 8 days ago so the TTL filter
-        # treats it as expired.  In production this would never happen
-        # organically — the row is created at the time of writing — but
-        # it lets us deterministically test the expiry code path.
-        eight_days_ago = "datetime('now', '-8 days')"
+        # Rewind the scan's scanned_at to 8 days ago so the TTL filter
+        # treats its occurrences as expired.
         with get_connection() as conn, conn:
             conn.execute(
-                "UPDATE fingerprint_occurrences SET created_at = " + eight_days_ago
-            )
-            conn.execute(
-                "UPDATE fingerprints SET created_at = " + eight_days_ago
+                "UPDATE history_scans SET scanned_at = datetime('now', '-8 days')"
             )
 
         result = get_fingerprint_occurrences(repo=_DEFAULT_REPO)
@@ -641,7 +974,7 @@ class TestTtl(unittest.TestCase):
         fp = compute_fingerprint(err)
         run = _run(run_id=2)
 
-        store_fingerprint(
+        _store_complete(
             fingerprint=fp,
             error_type=err.error_type,
             normalized_message=err.message,
@@ -654,7 +987,7 @@ class TestTtl(unittest.TestCase):
 
         with get_connection() as conn, conn:
             conn.execute(
-                "UPDATE fingerprint_occurrences SET created_at = datetime('now', '-8 days')"
+                "UPDATE history_scans SET scanned_at = datetime('now', '-8 days')"
             )
             conn.execute(
                 "UPDATE fingerprints SET created_at = datetime('now', '-8 days')"
@@ -664,20 +997,21 @@ class TestTtl(unittest.TestCase):
             )
 
         removed = purge_expired()
-        self.assertGreaterEqual(removed, 3)  # 1 fp + 1 occurrence + 1 run row
+        self.assertGreaterEqual(removed, 4)  # fp + occurrence + scan + run row
 
         with get_connection() as conn:
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM fingerprints").fetchone()[0], 0)
             self.assertEqual(
                 conn.execute("SELECT COUNT(*) FROM fingerprint_occurrences").fetchone()[0], 0
             )
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM history_scans").fetchone()[0], 0)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM run_metadata").fetchone()[0], 0)
 
     def test_purge_expired_keeps_fresh_rows(self) -> None:
         # A row created now (fresh created_at) must survive purge_expired.
         err = _error("keep me")
         fp = compute_fingerprint(err)
-        store_fingerprint(
+        _store_complete(
             fingerprint=fp,
             error_type=err.error_type,
             normalized_message=err.message,
@@ -716,6 +1050,7 @@ class TestClearAndStats(unittest.TestCase):
         self.assertIsInstance(s, CacheStats)
         self.assertEqual(s.fingerprint_count, 0)
         self.assertEqual(s.occurrence_count, 0)
+        self.assertEqual(s.scan_count, 0)
         self.assertEqual(s.run_metadata_count, 0)
         # db_size_bytes is the on-disk file size; even an "empty" SQLite
         # file is > 0 bytes, but on a brand-new install the file may not
@@ -726,7 +1061,7 @@ class TestClearAndStats(unittest.TestCase):
     def test_stats_reflects_inserts(self) -> None:
         err = _error("count me")
         fp = compute_fingerprint(err)
-        store_fingerprint(
+        _store_complete(
             fingerprint=fp,
             error_type=err.error_type,
             normalized_message=err.message,
@@ -740,12 +1075,13 @@ class TestClearAndStats(unittest.TestCase):
         s = stats()
         self.assertEqual(s.fingerprint_count, 1)
         self.assertEqual(s.occurrence_count, 1)
+        self.assertEqual(s.scan_count, 1)
         self.assertEqual(s.run_metadata_count, 1)
 
     def test_clear_empties_all_tables(self) -> None:
         err = _error("to clear")
         fp = compute_fingerprint(err)
-        store_fingerprint(
+        _store_complete(
             fingerprint=fp,
             error_type=err.error_type,
             normalized_message=err.message,
@@ -757,11 +1093,12 @@ class TestClearAndStats(unittest.TestCase):
         store_run_metadata(1, _DEFAULT_REPO, _run(run_id=1))
 
         removed = clear()
-        self.assertEqual(removed, 3)  # 1 fp + 1 occurrence + 1 run row
+        self.assertEqual(removed, 4)  # fp + occurrence + scan + run row
 
         s = stats()
         self.assertEqual(s.fingerprint_count, 0)
         self.assertEqual(s.occurrence_count, 0)
+        self.assertEqual(s.scan_count, 0)
         self.assertEqual(s.run_metadata_count, 0)
 
     def test_clear_is_idempotent(self) -> None:
@@ -805,7 +1142,7 @@ class TestCorruptedDb(unittest.TestCase):
         self.assertIn("fingerprints", tables)
 
         # And subsequent operations work end-to-end.
-        store_fingerprint(
+        _store_complete(
             fingerprint="deadbeef" * 2,  # 16 hex chars
             error_type="Test",
             normalized_message="after recovery",
@@ -855,7 +1192,7 @@ class TestHistoricalOccurrenceRoundTrip(unittest.TestCase):
         err = _error("division by zero")
         fp = compute_fingerprint(err)
 
-        store_fingerprint(
+        _store_complete(
             fingerprint=fp,
             error_type=err.error_type,
             normalized_message=err.message,

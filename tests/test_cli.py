@@ -222,6 +222,27 @@ class TestRenderRecentFailures(unittest.TestCase):
         self.assertIn("Failure rate:", out)
         self.assertIn("50%", out)
 
+    def test_failure_rate_excludes_unfinished_and_cancelled_runs(self) -> None:
+        """Only clear success/failure results count toward the rate."""
+        runs = [
+            _make_run(6, "failure", "push", datetime(2026, 1, 6, 10, 0, 0)),
+            _make_run(5, "success", "push", datetime(2026, 1, 5, 10, 0, 0)),
+            _make_run(4, "startup_failure", "push", datetime(2026, 1, 4, 10, 0, 0)),
+            _make_run(3, "cancelled", "push", datetime(2026, 1, 3, 10, 0, 0)),
+            _make_run(2, "in_progress", "push", datetime(2026, 1, 2, 10, 0, 0)),
+            _make_run(1, "skipped", "push", datetime(2026, 1, 1, 10, 0, 0)),
+        ]
+        _, mock_echo, _ = self._render(runs, json_output=True)
+        payload = json.loads(mock_echo.call_args.args[0])
+
+        self.assertEqual(payload["total_runs"], 6)
+        self.assertEqual(payload["eligible_runs"], 3)
+        self.assertEqual(payload["failed_runs"], 2)
+        self.assertEqual(payload["failure_rate"], "67%")
+        self.assertEqual(payload["recent_eligible_runs"], 3)
+        self.assertEqual(payload["recent_failure_rate"], "67%")
+        self.assertEqual([r["id"] for r in payload["recent_failed_runs"]], [6, 4])
+
     def test_table_branch_no_failed_runs_shows_placeholder(self):
         """With no failed runs the table must print the (no failed runs found) placeholder."""
         runs = [_make_run(5, "success", "push", datetime(2026, 1, 1, 10, 0, 0))]

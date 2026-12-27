@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-from dataclasses import replace
 
 import typer
 from rich.console import Console
@@ -17,11 +16,20 @@ from ci_context.cli.repo_utils import resolve_repo
 from ci_context.github.auth import resolve_token
 from ci_context.github.client import GitHubClient
 from ci_context.github.commits import get_commit_context
-from ci_context.github.exceptions import AuthError, RateLimitError, RunNotFoundError
-from ci_context.github.jobs import FAILURE_CONCLUSIONS, get_failed_jobs
+from ci_context.github.exceptions import (
+    AttemptNotFoundError,
+    AuthError,
+    RateLimitError,
+    RunNotFoundError,
+)
+from ci_context.github.jobs import (
+    FAILURE_CONCLUSIONS,
+    RATE_ELIGIBLE_CONCLUSIONS,
+    get_failed_jobs,
+)
 from ci_context.github.prs import find_pr_number, get_pr_context
 from ci_context.github.runs import get_run, list_workflow_runs
-from ci_context.models import FailureReport
+from ci_context.models import FailureReport, ReportWarning
 from ci_context.output.json_renderer import render_json
 from ci_context.output.rich_renderer import render_report
 from ci_context.report_builder import (
@@ -74,6 +82,10 @@ def run_command(
     """Analyze a single GitHub Actions run and generate a failure report."""
     verbose = ctx.obj.get("verbose", False)
 
+    if attempt is not None and attempt < 1:
+        console.print("[red]Error:[/red] --attempt must be at least 1.")
+        raise typer.Exit(1)
+
     # 1. Resolve authentication
     try:
         resolved_token = resolve_token(token)
@@ -100,14 +112,10 @@ def run_command(
                 console.print(f"[red]Error:[/red] {e}")
                 raise typer.Exit(1) from e
 
-            # Fetch run info
-            run_info = get_run(client, repo_str, run_id)
-
-            if attempt is not None:
-                # get_run returns the *latest* attempt's metadata; with
-                # --attempt N the errors below come from attempt N, so
-                # overwrite the header to keep the report self-consistent.
-                run_info = replace(run_info, attempt=attempt)
+            # Fetch metadata for the exact attempt the user asked for. The
+            # attempt-specific endpoint is the source of truth for the
+            # conclusion check below; there is no latest-attempt fallback.
+            run_info = get_run(client, repo_str, run_id, attempt=attempt)
 
             # Distinguish in-progress / non-failure / failure so that
             # conclusion=None (still running) is not misreported as success.
@@ -133,25 +141,63 @@ def run_command(
             # 4. Assemble the full FailureReport from all context sources.
             # Each optional context source can be switched off explicitly; the
             # flags exist so slow/expensive fetches can be skipped on demand.
+            report_warnings: list[ReportWarning] = []
             failed_jobs = get_failed_jobs(client, repo_str, run_id, attempt=attempt)
-            errors = _extract_errors_from_jobs(client, repo_str, failed_jobs)
-            commit = get_commit_context(client, repo_str, run_info.head_sha)
+            extraction = _extract_errors_from_jobs(client, repo_str, failed_jobs)
+            errors = extraction.errors
+            report_warnings.extend(extraction.warnings)
+            if run_info.conclusion == "startup_failure" and not failed_jobs:
+                report_warnings.append(
+                    ReportWarning(
+                        source="workflow",
+                        message=(
+                            "The workflow failed to start (startup_failure), so GitHub "
+                            "produced no job logs. Check the workflow file and the "
+                            "run's startup annotations."
+                        ),
+                    )
+                )
+            commit = get_commit_context(
+                client, repo_str, run_info.head_sha, warnings=report_warnings
+            )
 
             pr = None
             if not no_pr and run_info.event in _PR_EVENTS:
-                pr_number = find_pr_number(client, repo_str, run_id)
+                warnings_before_lookup = len(report_warnings)
+                pr_number = find_pr_number(
+                    client, repo_str, run_id, warnings=report_warnings
+                )
                 if pr_number is not None:
-                    pr = get_pr_context(client, repo_str, pr_number)
-                else:
+                    pr = get_pr_context(
+                        client, repo_str, pr_number, warnings=report_warnings
+                    )
+                elif len(report_warnings) == warnings_before_lookup:
                     console.print("[dim]No PR found for this run[/dim]")
 
             history = None
             if not no_history:
-                history = _build_history(client, repo_str, run_info, errors, max_history)
+                history = _build_history(
+                    client,
+                    repo_str,
+                    run_info,
+                    errors,
+                    max_history,
+                    warnings=report_warnings,
+                )
 
             report = FailureReport(
-                run=run_info, errors=errors, commit=commit, pr=pr, history=history
+                run=run_info,
+                errors=errors,
+                commit=commit,
+                pr=pr,
+                history=history,
+                warnings=report_warnings,
+                log_coverage=extraction.coverage,
             )
+            for warning in report_warnings:
+                console.print(
+                    Text(f"Warning [{warning.source}]: {warning.message}", style="yellow")
+                )
 
             # Render to stdout only — all status messages already went to stderr.
             if json_output:
@@ -160,6 +206,9 @@ def run_command(
                 typer.echo(render_report(report, no_color=no_color, error_lines=error_lines))
 
     except RunNotFoundError as e:
+        console.print(f"[red]Error:[/red] {e}")
+        raise typer.Exit(1) from e
+    except AttemptNotFoundError as e:
         console.print(f"[red]Error:[/red] {e}")
         raise typer.Exit(1) from e
     except typer.Exit:
@@ -201,16 +250,21 @@ def _render_recent_failures(
         count=max(limit * 5, 30),
     )
     total = len(runs)
-    failed = [r for r in runs if r.conclusion in FAILURE_CONCLUSIONS]
+    eligible = [r for r in runs if r.conclusion in RATE_ELIGIBLE_CONCLUSIONS]
+    failed = [r for r in eligible if r.conclusion in FAILURE_CONCLUSIONS]
     recent_failed = failed[:limit]
 
     # Recent window = first min(10, total) runs; runs come back created_at desc,
     # so the first entries are the most recent.
     recent = runs[: min(10, total)]
-    overall_rate = len(failed) / total if total > 0 else 0.0
+    recent_eligible = [
+        r for r in recent if r.conclusion in RATE_ELIGIBLE_CONCLUSIONS
+    ]
+    overall_rate = len(failed) / len(eligible) if eligible else 0.0
     recent_rate = (
-        sum(1 for r in recent if r.conclusion in FAILURE_CONCLUSIONS) / len(recent)
-        if recent
+        sum(1 for r in recent_eligible if r.conclusion in FAILURE_CONCLUSIONS)
+        / len(recent_eligible)
+        if recent_eligible
         else 0.0
     )
     trend = compute_trend(recent_rate, overall_rate)
@@ -221,8 +275,10 @@ def _render_recent_failures(
         payload = {
             "repo": repo_str,
             "total_runs": total,
+            "eligible_runs": len(eligible),
             "failed_runs": len(failed),
             "failure_rate": overall_pct,
+            "recent_eligible_runs": len(recent_eligible),
             "recent_failure_rate": recent_pct,
             "trend": trend,
             "recent_failed_runs": [
@@ -272,7 +328,8 @@ def _render_recent_failures(
     out_console.print(table)
     out_console.print(
         Text(
-            f"Failure rate: {overall_pct} overall · {recent_pct} recent · trend: {trend}",
+            f"Failure rate: {overall_pct} overall · {recent_pct} recent · "
+            f"trend: {trend} · based on {len(eligible)} completed runs",
             style="bold",
         )
     )

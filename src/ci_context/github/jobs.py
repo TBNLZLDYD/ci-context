@@ -13,8 +13,14 @@ from ci_context.github.client import GitHubClient
 
 logger = logging.getLogger(__name__)
 
-# Both "failure" and "timed_out" are failure conclusions in GitHub Actions
-FAILURE_CONCLUSIONS = {"failure", "timed_out"}
+# Workflow-run conclusions that represent an actual failure. "startup_failure"
+# means the workflow could not start at all (for example invalid YAML).
+FAILURE_CONCLUSIONS = {"failure", "timed_out", "startup_failure"}
+
+# Only completed runs with a clear success/failure outcome belong in a failure
+# rate denominator. Queued/in-progress, cancelled, skipped, neutral, stale and
+# action_required runs are deliberately excluded.
+RATE_ELIGIBLE_CONCLUSIONS = FAILURE_CONCLUSIONS | {"success"}
 
 # Consistent truncation marker format: ... (detail) ...
 TRUNCATION_MARKER = "... ({detail}) ..."
@@ -41,6 +47,14 @@ class JobInfo:
     steps: list[StepInfo]
 
 
+@dataclass(frozen=True)
+class LogFetchResult:
+    """Text of a job log plus a human-readable reason when the fetch failed."""
+
+    text: str | None
+    error: str | None = None
+
+
 def get_failed_jobs(
     client: GitHubClient,
     owner_repo: str,
@@ -50,10 +64,9 @@ def get_failed_jobs(
     """
     Get all failed jobs for a workflow run.
 
-    When ``attempt`` is given, the attempt-specific endpoint is queried first
-    (PyGithub only exposes the latest attempt). Any failure there — network,
-    404, malformed payload — logs a warning and falls back to the default
-    latest-attempt fetch so the report is never aborted by an attempt quirk.
+    When ``attempt`` is given, only the attempt-specific endpoint is used
+    (PyGithub only exposes the latest attempt). Its failures propagate so the
+    report can never silently show another attempt's jobs.
 
     Args:
         client: GitHubClient instance
@@ -67,22 +80,8 @@ def get_failed_jobs(
     if attempt is None:
         return _default_failed_jobs(client, owner_repo, run_id)
 
-    try:
-        jobs = _fetch_attempt_jobs(client, owner_repo, run_id, attempt)
-    except Exception as e:
-        # The attempt-specific endpoint is a convenience, not a contract: a
-        # failure here must degrade to the well-trodden latest-attempt path
-        # rather than take down the report.
-        logger.warning(
-            "Attempt %d jobs fetch failed for run %d in %s; falling back to latest: %s",
-            attempt,
-            run_id,
-            owner_repo,
-            e,
-        )
-        return _default_failed_jobs(client, owner_repo, run_id)
-
-    # Both "failure" and "timed_out" are failure conclusions in GitHub Actions
+    jobs = _fetch_attempt_jobs(client, owner_repo, run_id, attempt)
+    # failure, timed_out and startup_failure are the failure conclusions.
     return [job for job in jobs if job.conclusion in FAILURE_CONCLUSIONS]
 
 
@@ -94,7 +93,7 @@ def _default_failed_jobs(
     run = repo.get_workflow_run(run_id)
     jobs = run.jobs()
 
-    # Both "failure" and "timed_out" are failure conclusions in GitHub Actions
+    # failure, timed_out and startup_failure are the failure conclusions.
     return [
         _to_job_info(job)
         for job in jobs
@@ -121,21 +120,39 @@ def _fetch_attempt_jobs(
     # client.get() wraps the raw httpx GET in with_retry so transient 5xx /
     # timeout / connect failures get a single retry instead of failing
     # the whole report on a flaky network.
-    response = client.get(url)
-    response.raise_for_status()
+    jobs: list[JobInfo] = []
+    raw_seen = 0
+    page = 1
+    per_page = 100
+    while True:
+        separator = "&" if "?" in url else "?"
+        response = client.get(f"{url}{separator}per_page={per_page}&page={page}")
+        response.raise_for_status()
 
-    payload = response.json()
-    if not isinstance(payload, dict):
-        raise ValueError("attempts jobs response is not a JSON object")
-    raw_jobs = payload.get("jobs")
-    if not isinstance(raw_jobs, list):
-        raise ValueError("attempts jobs response missing 'jobs' list")
+        payload = response.json()
+        if not isinstance(payload, dict):
+            raise ValueError("attempts jobs response is not a JSON object")
+        raw_jobs = payload.get("jobs")
+        if not isinstance(raw_jobs, list):
+            raise ValueError("attempts jobs response missing 'jobs' list")
+        if not raw_jobs:
+            break
+        raw_seen += len(raw_jobs)
+        jobs.extend(
+            _attempt_job_to_info(job)
+            for job in raw_jobs
+            if isinstance(job, dict)
+        )
 
-    return [
-        _attempt_job_to_info(job)
-        for job in raw_jobs
-        if isinstance(job, dict)
-    ]
+        total = payload.get("total_count")
+        if isinstance(total, int):
+            if raw_seen >= total:
+                break
+        elif len(raw_jobs) < per_page:
+            break
+        page += 1
+
+    return jobs
 
 
 def _attempt_job_to_info(payload: dict[str, object]) -> JobInfo:
@@ -202,14 +219,22 @@ def _parse_iso_datetime(value: object) -> datetime | None:
 
 
 def fetch_job_log(client: GitHubClient, owner_repo: str, job_id: int) -> str | None:
+    """Download job logs and return only the text (or None on failure)."""
+    return fetch_job_log_result(client, owner_repo, job_id).text
+
+
+def fetch_job_log_result(
+    client: GitHubClient, owner_repo: str, job_id: int
+) -> LogFetchResult:
     """
-    Download job logs via httpx.
+    Download job logs via httpx and report why a failure happened.
 
     The job-level endpoint returns a 302 redirect to plain text (not a zip
     archive). httpx with follow_redirects=True follows this transparently.
 
-    On failure, logs a warning/error and returns None (graceful degradation).
-    Use --verbose to see diagnostic messages.
+    On failure, logs a warning/error and returns ``text=None`` plus a short
+    reason. Callers can then surface the gap instead of guessing whether the
+    job had no errors.
 
     Args:
         client: GitHubClient instance
@@ -217,7 +242,7 @@ def fetch_job_log(client: GitHubClient, owner_repo: str, job_id: int) -> str | N
         job_id: Job ID
 
     Returns:
-        Raw log text, or None if fetch failed
+        LogFetchResult with text or an error reason.
     """
     owner, repo_name = owner_repo.split("/", 1)
     url = f"/repos/{owner}/{repo_name}/actions/jobs/{job_id}/logs"
@@ -233,7 +258,7 @@ def fetch_job_log(client: GitHubClient, owner_repo: str, job_id: int) -> str | N
         # Empty log: return a marker so callers can surface it
         # rather than silently skipping the job.
         if not raw_log.strip():
-            return "No log output available for this job"
+            return LogFetchResult("No log output available for this job")
 
         # Truncate large logs: keep first 1000 + last 1000 lines.
         # Use OR logic — a log that exceeds 10MB OR has >2000 lines needs truncation;
@@ -256,31 +281,40 @@ def fetch_job_log(client: GitHubClient, owner_repo: str, job_id: int) -> str | N
                 marker = TRUNCATION_MARKER.format(detail="truncated, log > 10 MB")
                 raw_log = head + "\n" + marker + "\n" + tail
 
-        return raw_log
+        return LogFetchResult(raw_log)
 
     except httpx.HTTPStatusError as e:
         # Distinguish common status codes for better diagnostics
         if e.response.status_code == 404:
             logger.warning("Job %d logs expired or deleted", job_id)
+            reason = "logs expired or deleted (HTTP 404)"
+        elif e.response.status_code == 401:
+            logger.warning("Authentication failed fetching job %d logs", job_id)
+            reason = "authentication failed (HTTP 401)"
         elif e.response.status_code == 429:
             logger.warning("Rate limited while fetching job %d logs", job_id)
+            reason = "rate limited (HTTP 429)"
+        elif e.response.status_code == 403:
+            logger.warning("HTTP 403 fetching job %d logs", job_id)
+            reason = "permission denied or rate limited (HTTP 403)"
         else:
             logger.warning("HTTP %d fetching job %d logs", e.response.status_code, job_id)
-        return None
+            reason = f"HTTP {e.response.status_code}"
+        return LogFetchResult(None, reason)
 
     except httpx.TimeoutException:
         logger.warning("Timeout fetching job %d logs", job_id)
-        return None
+        return LogFetchResult(None, "request timed out")
 
     except httpx.RequestError as e:
         # Covers ConnectError, NetworkError, and other transport failures
         logger.warning("Network error fetching job %d logs: %s", job_id, e)
-        return None
+        return LogFetchResult(None, f"network error: {e}")
 
     except Exception as e:
         # Catch-all for truly unexpected errors (e.g. response.text decoding)
         logger.error("Unexpected error fetching job %d logs: %s", job_id, e)
-        return None
+        return LogFetchResult(None, f"unexpected error: {e}")
 
 
 def _to_job_info(job: PyGithubWorkflowJob) -> JobInfo:

@@ -25,6 +25,7 @@ class WorkflowRunInfo:
     url: str
     attempt: int = 1
     duration_seconds: float | None = None
+    workflow_path: str = ""  # e.g. ".github/workflows/ci.yml"
 
 
 @dataclass
@@ -43,6 +44,32 @@ class ExtractedError:
     raw_lines: list[str] = field(default_factory=list)  # Original log lines (up to 5)
     occurrence_count: int = 1  # How many times this error appeared in the run
     step_name: str = ""  # Which step produced this error
+
+
+@dataclass
+class JobLogCoverage:
+    """How many failed-job logs were actually available for extraction."""
+
+    total_jobs: int = 0
+    fetched_jobs: int = 0
+    failed_job_ids: list[int] = field(default_factory=list)
+
+
+@dataclass
+class ReportWarning:
+    """A visible note that some context could not be fetched or is incomplete."""
+
+    source: str  # "job_logs" | "commit" | "pr" | "history" | ...
+    message: str
+
+
+@dataclass
+class ErrorExtractionResult:
+    """Extracted errors plus enough metadata to expose incomplete job logs."""
+
+    errors: list[ExtractedError] = field(default_factory=list)
+    coverage: JobLogCoverage = field(default_factory=JobLogCoverage)
+    warnings: list[ReportWarning] = field(default_factory=list)
 
 
 @dataclass
@@ -108,6 +135,8 @@ class HistoryReport:
     recent_failure_rate: str  # "60%"
     trend: str  # "increasing" | "stable" | "decreasing"
     pattern_matches: list[PatternMatch] = field(default_factory=list)
+    eligible_runs: int = 0
+    recent_eligible_runs: int = 0
 
 
 @dataclass
@@ -124,16 +153,21 @@ class FailureReport:
     commit: CommitInfo | None = None
     pr: PRInfo | None = None
     history: HistoryReport | None = None
+    warnings: list[ReportWarning] = field(default_factory=list)
+    log_coverage: JobLogCoverage | None = None
 
 
 __all__ = [
     "ChangedFile",
     "CommitInfo",
+    "ErrorExtractionResult",
     "ExtractedError",
     "FailureReport",
     "HistoryReport",
+    "JobLogCoverage",
     "PRInfo",
     "PatternMatch",
+    "ReportWarning",
     "ReviewComment",
     "WorkflowRunInfo",
 ]

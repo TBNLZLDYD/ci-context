@@ -69,6 +69,7 @@ def cache_stats() -> None:
     table.add_column("Value")
     table.add_row("Fingerprints", str(s.fingerprint_count))
     table.add_row("Fingerprint occurrences", str(s.occurrence_count))
+    table.add_row("History scan records", str(s.scan_count))
     table.add_row("Run metadata entries", str(s.run_metadata_count))
     table.add_row("Database size", _humanise_bytes(s.db_size_bytes))
     table.add_row("Database path", s.db_path)

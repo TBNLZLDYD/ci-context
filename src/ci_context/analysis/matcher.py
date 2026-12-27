@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ci_context.analysis.fingerprint import compute_fingerprint
+from ci_context.analysis.fingerprint import compute_fingerprint, normalize_error_message
 from ci_context.models import ExtractedError, HistoryReport, PatternMatch
 
 # ---------------------------------------------------------------------------
@@ -25,6 +25,11 @@ class HistoricalOccurrence:
     run_id: int
     timestamp: str  # ISO-8601
     commit_message: str
+    attempt: int = 1
+    # Needed for similarity matching: hashes have no usable similarity, so
+    # compare the normalized message itself (within the same error_type).
+    error_type: str = ""
+    normalized_message: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -74,6 +79,11 @@ def _levenshtein_similarity(s1: str, s2: str) -> float:
     return 1.0 - levenshtein_distance(s1, s2) / max_len
 
 
+def _related_run_ids(occs: list[HistoricalOccurrence]) -> list[int]:
+    """Run ids in first-seen order, without duplicates across attempts."""
+    return list(dict.fromkeys(occ.run_id for occ in occs))
+
+
 # ---------------------------------------------------------------------------
 # Core matching logic
 # ---------------------------------------------------------------------------
@@ -95,9 +105,6 @@ def match_errors(
     """
     results: list[PatternMatch] = []
 
-    # Pre-collect all historical fingerprint keys for similarity scanning
-    all_hist_fps = list(historical_fingerprints.keys())
-
     for error in current_errors:
         fp = compute_fingerprint(error)
 
@@ -111,30 +118,38 @@ def match_errors(
                     occurrence_count=len(occs) + 1,  # +1 for current occurrence
                     first_seen=occs[0].timestamp,
                     last_seen=occs[-1].timestamp,
-                    related_runs=[o.run_id for o in occs],
+                    related_runs=_related_run_ids(occs),
                 )
             )
             continue
 
-        # --- Similar match (Levenshtein) -----------------------------------
+        # --- Similar match (Levenshtein on normalized messages) ------------
+        # Never compare SHA-256 digests: a one-character change rewrites the
+        # whole digest. Historical entries carry their type + normalized text
+        # (joined from the fingerprints table for cached rows).
         best_sim = 0.0
-        best_fp = ""
-        for hist_fp in all_hist_fps:
-            sim = _levenshtein_similarity(fp, hist_fp)
+        best_occs: list[HistoricalOccurrence] = []
+        current_message = normalize_error_message(error)
+        for occs in historical_fingerprints.values():
+            if not occs or occs[0].error_type != error.error_type:
+                continue
+            hist_message = occs[0].normalized_message
+            if not current_message or not hist_message:
+                continue
+            sim = _levenshtein_similarity(current_message, hist_message)
             if sim > best_sim:
                 best_sim = sim
-                best_fp = hist_fp
+                best_occs = occs
 
-        if best_sim > 0.8 and best_fp:
-            occs = historical_fingerprints[best_fp]
+        if best_sim > 0.8 and best_occs:
             results.append(
                 PatternMatch(
                     fingerprint=fp,
                     match_type="similar",
-                    occurrence_count=len(occs) + 1,
-                    first_seen=occs[0].timestamp,
-                    last_seen=occs[-1].timestamp,
-                    related_runs=[o.run_id for o in occs],
+                    occurrence_count=len(best_occs) + 1,
+                    first_seen=best_occs[0].timestamp,
+                    last_seen=best_occs[-1].timestamp,
+                    related_runs=_related_run_ids(best_occs),
                 )
             )
             continue
@@ -302,16 +317,24 @@ def build_history_report(
     failed_runs: int,
     recent_total_runs: int,
     recent_failed_runs: int,
+    eligible_runs: int | None = None,
+    recent_eligible_runs: int | None = None,
 ) -> HistoryReport:
     """Build a complete HistoryReport from current errors and historical data.
 
     Computes failure rates, trend, pattern matches (with commit hints), and
     assembles the final report.
     """
-    # Failure rates as percentage strings
-    overall_rate = failed_runs / total_runs if total_runs > 0 else 0.0
+    # Failure rates use completed success/failure runs as the denominator.
+    # total_runs stays the "analyzed" count (including ineligible runs); when a
+    # caller does not supply eligible counts (older callers/tests), fall back.
+    overall_denominator = total_runs if eligible_runs is None else eligible_runs
+    recent_denominator = (
+        recent_total_runs if recent_eligible_runs is None else recent_eligible_runs
+    )
+    overall_rate = failed_runs / overall_denominator if overall_denominator > 0 else 0.0
     recent_rate = (
-        recent_failed_runs / recent_total_runs if recent_total_runs > 0 else 0.0
+        recent_failed_runs / recent_denominator if recent_denominator > 0 else 0.0
     )
 
     # round rather than int: truncation would show 66% for 2/3 failures, which
@@ -331,4 +354,8 @@ def build_history_report(
         recent_failure_rate=recent_failure_rate_pct,
         trend=trend,
         pattern_matches=matches,
+        eligible_runs=total_runs if eligible_runs is None else eligible_runs,
+        recent_eligible_runs=(
+            recent_total_runs if recent_eligible_runs is None else recent_eligible_runs
+        ),
     )

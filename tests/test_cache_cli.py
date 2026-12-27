@@ -11,6 +11,7 @@ All tests redirect the cache file to a per-test temp directory so the real
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import tempfile
 import unittest
@@ -24,6 +25,7 @@ from ci_context.analysis.fingerprint import compute_fingerprint
 from ci_context.cache import db
 from ci_context.cli.cache import cache_clear, cache_purge, cache_stats
 from ci_context.cli.main import app
+from ci_context.github.jobs import LogFetchResult
 from ci_context.models import ExtractedError, WorkflowRunInfo
 
 
@@ -51,6 +53,7 @@ def _make_run(
     conclusion: str | None = "failure",
     status: str = "completed",
     head_sha: str | None = None,
+    attempt: int = 1,
 ) -> WorkflowRunInfo:
     """Build a real WorkflowRunInfo for seeding the cache in tests."""
     return WorkflowRunInfo(
@@ -62,14 +65,38 @@ def _make_run(
         event="push",
         created_at=datetime(2025, 1, 1, tzinfo=UTC),
         url=f"https://github.com/owner/repo/actions/runs/{run_id}",
-        attempt=1,
+        attempt=attempt,
         duration_seconds=10.0,
+        workflow_path=".github/workflows/ci.yml",
     )
 
 
 def _make_error(message: str = "boom") -> ExtractedError:
     """Build a real ExtractedError for fingerprint computation."""
     return ExtractedError(error_type="Python Traceback", message=message)
+
+
+def _seed_complete(
+    fingerprint: str,
+    error_type: str,
+    normalized_message: str,
+    run_id: int,
+    repo: str,
+    commit_message: str,
+    timestamp: str,
+    *,
+    attempt: int = 1,
+) -> None:
+    """Seed one complete scan containing exactly this fingerprint."""
+    db.store_fingerprints(
+        run_id,
+        repo,
+        commit_message,
+        timestamp,
+        {fingerprint: (error_type, normalized_message)},
+        attempt=attempt,
+        complete=True,
+    )
 
 
 class TestCacheClearCommand(unittest.TestCase):
@@ -96,7 +123,7 @@ class TestCacheClearCommand(unittest.TestCase):
         run = _make_run(run_id=42)
         err = _make_error("first")
         fp = compute_fingerprint(err)
-        db.store_fingerprint(
+        _seed_complete(
             fingerprint=fp,
             error_type=err.error_type,
             normalized_message=err.message,
@@ -109,8 +136,8 @@ class TestCacheClearCommand(unittest.TestCase):
 
         result = _invoke_app(["cache", "clear"])
         self.assertEqual(result.exit_code, 0)
-        # 1 fingerprint + 1 occurrence + 1 run_metadata = 3 rows.
-        self.assertIn("3 row", result.stderr)
+        # fingerprint + occurrence + scan record + run_metadata = 4 rows.
+        self.assertIn("4 row", result.stderr)
 
         # Sanity: the underlying tables are empty.
         s = db.stats()
@@ -120,7 +147,7 @@ class TestCacheClearCommand(unittest.TestCase):
 
     def test_clear_direct_function_call(self) -> None:
         """The undecorated ``cache_clear`` function must work standalone too."""
-        db.store_fingerprint(
+        _seed_complete(
             fingerprint="a" * 16,
             error_type="T",
             normalized_message="m",
@@ -154,6 +181,7 @@ class TestCacheStatsCommand(unittest.TestCase):
         for label in (
             "Fingerprints",
             "Fingerprint occurrences",
+            "History scan records",
             "Run metadata entries",
             "Database size",
             "Database path",
@@ -164,7 +192,7 @@ class TestCacheStatsCommand(unittest.TestCase):
     def test_stats_reflects_seeded_data(self) -> None:
         """Inserted rows must show up in the rendered counts."""
         for run_id in (1, 2, 3):
-            db.store_fingerprint(
+            _seed_complete(
                 fingerprint=f"fp{run_id:013x}",
                 error_type="T",
                 normalized_message=f"msg {run_id}",
@@ -223,7 +251,7 @@ class TestCachePurgeCommand(unittest.TestCase):
 
     def test_purge_removes_expired_rows(self) -> None:
         """Rows older than the TTL must be deleted by purge."""
-        db.store_fingerprint(
+        _seed_complete(
             fingerprint="a" * 16,
             error_type="T",
             normalized_message="m",
@@ -235,19 +263,19 @@ class TestCachePurgeCommand(unittest.TestCase):
         # Backdate the row past the TTL.
         with db.get_connection() as conn, conn:
             conn.execute(
-                "UPDATE fingerprint_occurrences SET created_at = datetime('now', '-8 days')"
+                "UPDATE history_scans SET scanned_at = datetime('now', '-8 days')"
             )
             conn.execute("UPDATE fingerprints SET created_at = datetime('now', '-8 days')")
 
         result = _invoke_app(["cache", "purge"])
         self.assertEqual(result.exit_code, 0)
-        # 1 fingerprint + 1 occurrence = 2 rows purged.
-        self.assertIn("2 row", result.stderr)
+        # fingerprint + occurrence + scan record = 3 rows purged.
+        self.assertIn("3 row", result.stderr)
         self.assertEqual(db.stats().fingerprint_count, 0)
 
     def test_purge_keeps_fresh_rows(self) -> None:
         """Fresh rows must survive a purge invocation."""
-        db.store_fingerprint(
+        _seed_complete(
             fingerprint="a" * 16,
             error_type="T",
             normalized_message="m",
@@ -297,6 +325,75 @@ class TestBuildHistoryCacheIntegration(unittest.TestCase):
     def tearDown(self) -> None:
         self._cm.__exit__(None, None, None)
 
+    def test_workflow_path_is_used_without_extra_lookup(self) -> None:
+        """History must scope itself from the run's saved workflow path."""
+        mock_client = MagicMock()
+        with (
+            patch("ci_context.report_builder.list_workflow_runs", return_value=[]) as mock_list,
+            patch("ci_context.report_builder.build_history_report") as mock_build,
+        ):
+            from ci_context.report_builder import build_history as _build_history
+
+            _build_history(
+                mock_client, "owner/repo", self.current_run, self.current_errors, 10
+            )
+
+        mock_list.assert_called_once_with(
+            mock_client, "owner/repo", workflow_id="ci.yml", count=10
+        )
+        mock_build.assert_called_once()
+
+    def test_missing_workflow_path_skips_history_instead_of_repo_fallback(self) -> None:
+        """An unknown workflow must not turn into a repo-wide comparison."""
+        self.current_run.workflow_path = ""
+        mock_client = MagicMock()
+        history_warnings: list = []
+        with (
+            patch("ci_context.report_builder.list_workflow_runs") as mock_list,
+        ):
+            from ci_context.report_builder import build_history as _build_history
+
+            result = _build_history(
+                mock_client,
+                "owner/repo",
+                self.current_run,
+                self.current_errors,
+                10,
+                warnings=history_warnings,
+            )
+
+        self.assertIsNone(result)
+        mock_list.assert_not_called()
+        self.assertTrue(
+            any("workflow" in warning.message for warning in history_warnings)
+        )
+
+    def test_overall_failure_rate_uses_only_eligible_runs(self) -> None:
+        """Overall rate must match the eligible denominator shown in the report."""
+        runs = [
+            self.current_run,
+            _make_run(run_id=1, conclusion="failure"),
+            _make_run(run_id=2, conclusion="success"),
+            _make_run(run_id=3, conclusion="cancelled"),
+            _make_run(run_id=4, conclusion="skipped"),
+            _make_run(run_id=5, conclusion="in_progress", status="in_progress"),
+        ]
+        mock_client = MagicMock()
+        with patch(
+            "ci_context.report_builder.list_workflow_runs", return_value=runs
+        ):
+            from ci_context.report_builder import build_history as _build_history
+
+            report = _build_history(mock_client, "owner/repo", self.current_run, [], 10)
+
+        self.assertIsNotNone(report)
+        assert report is not None
+        self.assertEqual(report.total_runs_analyzed, 5)
+        self.assertEqual(report.eligible_runs, 2)
+        self.assertEqual(report.failure_rate, "50%")
+        self.assertEqual(report.recent_eligible_runs, 2)
+        self.assertEqual(report.recent_failure_rate, "50%")
+
     def test_cache_miss_calls_api_and_writes_back(self) -> None:
         """First-ever run: every API helper is called, and data is cached."""
         mock_client = MagicMock()
@@ -304,7 +401,6 @@ class TestBuildHistoryCacheIntegration(unittest.TestCase):
         fp = compute_fingerprint(err)
 
         with (
-            patch("ci_context.report_builder.get_workflow_file", return_value="ci.yml"),
             patch(
                 "ci_context.report_builder.list_workflow_runs",
                 return_value=[self.current_run, self.historical_run],
@@ -316,11 +412,10 @@ class TestBuildHistoryCacheIntegration(unittest.TestCase):
                 "ci_context.report_builder.get_failed_jobs", return_value=[MagicMock(id=1)]
             ) as mock_jobs,
             patch(
-                "ci_context.report_builder.fetch_job_log",
-                return_value="Traceback (most recent call last):",
+                "ci_context.report_builder.fetch_job_log_result",
+                return_value=LogFetchResult("Traceback (most recent call last):"),
             ),
             patch("ci_context.report_builder.extract_errors", return_value=[err]) as mock_extract,
-            patch("ci_context.report_builder.console"),
             patch("ci_context.report_builder.build_history_report") as mock_build,
         ):
             from ci_context.report_builder import build_history as _build_history
@@ -340,11 +435,11 @@ class TestBuildHistoryCacheIntegration(unittest.TestCase):
         self.assertEqual(cached[fp][0].run_id, 100)
 
     def test_cache_hit_skips_log_fetch(self) -> None:
-        """A second invocation must not call fetch_job_log for the cached run."""
+        """A second invocation must not call fetch_job_log_result for the cached run."""
         # Seed the cache as if a previous run had already extracted this.
         err = self.current_errors[0]
         fp = compute_fingerprint(err)
-        db.store_fingerprint(
+        _seed_complete(
             fingerprint=fp,
             error_type=err.error_type,
             normalized_message=err.message,
@@ -356,7 +451,6 @@ class TestBuildHistoryCacheIntegration(unittest.TestCase):
 
         mock_client = MagicMock()
         with (
-            patch("ci_context.report_builder.get_workflow_file", return_value="ci.yml"),
             patch(
                 "ci_context.report_builder.list_workflow_runs",
                 return_value=[self.current_run, self.historical_run],
@@ -365,9 +459,8 @@ class TestBuildHistoryCacheIntegration(unittest.TestCase):
                 "ci_context.report_builder.get_commit_message", return_value="unused"
             ) as mock_msg,
             patch("ci_context.report_builder.get_failed_jobs") as mock_jobs,
-            patch("ci_context.report_builder.fetch_job_log") as mock_log,
+            patch("ci_context.report_builder.fetch_job_log_result") as mock_log,
             patch("ci_context.report_builder.extract_errors") as mock_extract,
-            patch("ci_context.report_builder.console"),
             patch("ci_context.report_builder.build_history_report") as mock_build,
         ):
             from ci_context.report_builder import build_history as _build_history
@@ -395,7 +488,7 @@ class TestBuildHistoryCacheIntegration(unittest.TestCase):
         # Seed the cache only for the historical run.
         err = self.current_errors[0]
         fp = compute_fingerprint(err)
-        db.store_fingerprint(
+        _seed_complete(
             fingerprint=fp,
             error_type=err.error_type,
             normalized_message=err.message,
@@ -420,7 +513,6 @@ class TestBuildHistoryCacheIntegration(unittest.TestCase):
 
         mock_client = MagicMock()
         with (
-            patch("ci_context.report_builder.get_workflow_file", return_value="ci.yml"),
             patch(
                 "ci_context.report_builder.list_workflow_runs",
                 return_value=[self.current_run, cached_run_with_distinct_sha, new_run],
@@ -431,9 +523,11 @@ class TestBuildHistoryCacheIntegration(unittest.TestCase):
             patch(
                 "ci_context.report_builder.get_failed_jobs", return_value=[MagicMock(id=99)]
             ) as mock_jobs,
-            patch("ci_context.report_builder.fetch_job_log", return_value="log"),
+            patch(
+                "ci_context.report_builder.fetch_job_log_result",
+                return_value=LogFetchResult("log"),
+            ),
             patch("ci_context.report_builder.extract_errors", return_value=[err]) as mock_extract,
-            patch("ci_context.report_builder.console"),
             patch("ci_context.report_builder.build_history_report") as mock_build,
         ):
             from ci_context.report_builder import build_history as _build_history
@@ -458,6 +552,126 @@ class TestBuildHistoryCacheIntegration(unittest.TestCase):
         cached_run_ids = {occ.run_id for occs in cached.values() for occ in occs}
         self.assertEqual(cached_run_ids, {100, 200})
 
+    def test_partial_scan_is_not_cached_as_complete(self) -> None:
+        """One missing job log must leave the historical run retryable."""
+        mock_client = MagicMock()
+        with (
+            patch(
+                "ci_context.report_builder.list_workflow_runs",
+                return_value=[self.current_run, self.historical_run],
+            ),
+            patch("ci_context.report_builder.get_commit_message", return_value="m"),
+            patch(
+                "ci_context.report_builder.get_failed_jobs",
+                return_value=[MagicMock(id=17), MagicMock(id=18)],
+            ),
+            patch(
+                "ci_context.report_builder.fetch_job_log_result",
+                return_value=LogFetchResult(None, "HTTP 500"),
+            ),
+            patch("ci_context.report_builder.extract_errors") as mock_extract,
+            patch("ci_context.report_builder.build_history_report"),
+        ):
+            from ci_context.report_builder import build_history as _build_history
+
+            _build_history(
+                mock_client, "owner/repo", self.current_run, self.current_errors, 10
+            )
+
+        mock_extract.assert_not_called()
+        self.assertEqual(db.get_complete_scan_keys("owner/repo"), set())
+        self.assertEqual(db.get_fingerprint_occurrences(repo="owner/repo"), {})
+        with db.get_connection() as conn:
+            row = conn.execute(
+                "SELECT status, failed_job_ids FROM history_scans "
+                "WHERE repo = 'owner/repo' AND run_id = 100 AND attempt = 1"
+            ).fetchone()
+        self.assertEqual(row[0], "partial")
+        self.assertEqual(sorted(json.loads(row[1])), [17, 18])
+
+    def test_zero_error_complete_scan_is_a_cache_hit(self) -> None:
+        """A clean history log is scanned once, then never fetched again."""
+        mock_client = MagicMock()
+        with (
+            patch(
+                "ci_context.report_builder.list_workflow_runs",
+                return_value=[self.current_run, self.historical_run],
+            ),
+            patch("ci_context.report_builder.get_commit_message", return_value="m"),
+            patch(
+                "ci_context.report_builder.get_failed_jobs",
+                return_value=[MagicMock(id=1)],
+            ),
+            patch(
+                "ci_context.report_builder.fetch_job_log_result",
+                return_value=LogFetchResult("clean log"),
+            ),
+            patch("ci_context.report_builder.extract_errors", return_value=[]),
+            patch("ci_context.report_builder.build_history_report"),
+        ):
+            from ci_context.report_builder import build_history as _build_history
+
+            _build_history(
+                mock_client, "owner/repo", self.current_run, self.current_errors, 10
+            )
+
+        self.assertEqual(db.get_complete_scan_keys("owner/repo"), {(100, 1)})
+        with (
+            patch(
+                "ci_context.report_builder.list_workflow_runs",
+                return_value=[self.current_run, self.historical_run],
+            ),
+            patch("ci_context.report_builder.get_commit_message") as mock_msg,
+            patch("ci_context.report_builder.get_failed_jobs") as mock_jobs,
+            patch("ci_context.report_builder.fetch_job_log_result") as mock_log,
+            patch("ci_context.report_builder.extract_errors") as mock_extract,
+            patch("ci_context.report_builder.build_history_report"),
+        ):
+            _build_history(
+                mock_client, "owner/repo", self.current_run, self.current_errors, 10
+            )
+        mock_msg.assert_not_called()
+        mock_jobs.assert_not_called()
+        mock_log.assert_not_called()
+        mock_extract.assert_not_called()
+
+    def test_cache_hit_requires_matching_attempt(self) -> None:
+        """Cache from attempt 1 must not satisfy a latest attempt 2 run."""
+        _seed_complete(
+            fingerprint=compute_fingerprint(self.current_errors[0]),
+            error_type=self.current_errors[0].error_type,
+            normalized_message=self.current_errors[0].message,
+            run_id=100,
+            repo="owner/repo",
+            commit_message="old attempt",
+            timestamp="2025-01-01T00:00:00Z",
+            attempt=1,
+        )
+        attempt_two = _make_run(run_id=100, conclusion="failure", attempt=2)
+        mock_client = MagicMock()
+        with (
+            patch(
+                "ci_context.report_builder.list_workflow_runs",
+                return_value=[self.current_run, attempt_two],
+            ),
+            patch("ci_context.report_builder.get_commit_message", return_value="new") as mock_msg,
+            patch("ci_context.report_builder.get_failed_jobs", return_value=[]) as mock_jobs,
+            patch("ci_context.report_builder.fetch_job_log_result") as mock_log,
+            patch("ci_context.report_builder.extract_errors") as mock_extract,
+            patch("ci_context.report_builder.build_history_report"),
+        ):
+            from ci_context.report_builder import build_history as _build_history
+
+            _build_history(
+                mock_client, "owner/repo", self.current_run, self.current_errors, 10
+            )
+
+        mock_msg.assert_called_once()
+        mock_jobs.assert_called_once()
+        mock_log.assert_not_called()
+        mock_extract.assert_not_called()
+        self.assertEqual(db.get_complete_scan_keys("owner/repo"), {(100, 1), (100, 2)})
+
     def test_cache_read_failure_does_not_abort_history(self) -> None:
         """A broken cache read must not prevent history from being reported.
 
@@ -468,16 +682,17 @@ class TestBuildHistoryCacheIntegration(unittest.TestCase):
         err = self.current_errors[0]
 
         with (
-            patch("ci_context.report_builder.get_workflow_file", return_value="ci.yml"),
             patch(
                 "ci_context.report_builder.list_workflow_runs",
                 return_value=[self.current_run, self.historical_run],
             ),
             patch("ci_context.report_builder.get_commit_message", return_value="m"),
             patch("ci_context.report_builder.get_failed_jobs", return_value=[MagicMock(id=1)]),
-            patch("ci_context.report_builder.fetch_job_log", return_value="log"),
+            patch(
+                "ci_context.report_builder.fetch_job_log_result",
+                return_value=LogFetchResult("log"),
+            ),
             patch("ci_context.report_builder.extract_errors", return_value=[err]),
-            patch("ci_context.report_builder.console"),
             # Force the cache read to explode — the build must still succeed.
             patch(
                 "ci_context.report_builder.cache_db.get_fingerprint_occurrences",
@@ -504,12 +719,10 @@ class TestBuildHistoryCacheIntegration(unittest.TestCase):
         """
         mock_client = MagicMock()
         with (
-            patch("ci_context.report_builder.get_workflow_file", return_value="ci.yml"),
             patch(
                 "ci_context.report_builder.list_workflow_runs",
                 return_value=[self.current_run, self.historical_run],
             ),
-            patch("ci_context.report_builder.console"),
             patch("ci_context.report_builder.build_history_report") as mock_build,
             patch(
                 "ci_context.report_builder.cache_db.get_fingerprint_occurrences"
@@ -533,16 +746,17 @@ class TestBuildHistoryCacheIntegration(unittest.TestCase):
         err = self.current_errors[0]
 
         with (
-            patch("ci_context.report_builder.get_workflow_file", return_value="ci.yml"),
             patch(
                 "ci_context.report_builder.list_workflow_runs",
                 return_value=[self.current_run, self.historical_run],
             ),
             patch("ci_context.report_builder.get_commit_message", return_value="m"),
             patch("ci_context.report_builder.get_failed_jobs", return_value=[MagicMock(id=1)]),
-            patch("ci_context.report_builder.fetch_job_log", return_value="log"),
+            patch(
+                "ci_context.report_builder.fetch_job_log_result",
+                return_value=LogFetchResult("log"),
+            ),
             patch("ci_context.report_builder.extract_errors", return_value=[err]),
-            patch("ci_context.report_builder.console"),
             # Force the cache write to explode on every store_fingerprints call.
             patch(
                 "ci_context.report_builder.cache_db.store_fingerprints",

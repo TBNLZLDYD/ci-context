@@ -3,8 +3,26 @@
 import unittest
 from unittest.mock import MagicMock
 
-from ci_context.github.commits import MAX_CHANGED_FILES, get_commit_context
+from ci_context.github.commits import (
+    MAX_CHANGED_FILES,
+    get_commit_context,
+    get_commit_message,
+)
 from ci_context.models import CommitInfo
+
+
+class _PaginatedFiles:
+    """Stand-in for PyGithub's lazy commit.files pagination."""
+
+    def __init__(self, files: list, fail_at: int | None = None) -> None:
+        self._files = files
+        self._fail_at = fail_at
+
+    def __iter__(self):
+        for index, item in enumerate(self._files):
+            if self._fail_at is not None and index >= self._fail_at:
+                raise RuntimeError("next changed-files page failed")
+            yield item
 
 
 class TestGetCommitContext(unittest.TestCase):
@@ -82,14 +100,53 @@ class TestGetCommitContext(unittest.TestCase):
         self.assertEqual(len(result.changed_files), MAX_CHANGED_FILES)
         self.assertEqual(result.changed_files[0].path, "f0.py")
 
+    def test_paginated_files_stop_before_later_pages(self) -> None:
+        """The cap must avoid reading any page beyond the needed 50 files."""
+        client = self._make_client()
+        files = _PaginatedFiles(
+            [self._make_file(f"f{i}.py", 1, 1) for i in range(100)],
+            fail_at=MAX_CHANGED_FILES,
+        )
+        commit = self._make_commit(files)
+        client.get_repo.return_value.get_commit.return_value = commit
+
+        result = get_commit_context(client, "owner/repo", "abc123")
+
+        self.assertEqual(len(result.changed_files), MAX_CHANGED_FILES)
+
+    def test_later_page_failure_returns_stub_and_warning(self) -> None:
+        """A failure while reading files must not escape as a report crash."""
+        client = self._make_client()
+        files = _PaginatedFiles(
+            [self._make_file("a.py", 1, 1), self._make_file("b.py", 1, 1)],
+            fail_at=1,
+        )
+        commit = self._make_commit(files)
+        client.get_repo.return_value.get_commit.return_value = commit
+        warnings: list = []
+
+        result = get_commit_context(
+            client, "owner/repo", "abc123", warnings=warnings
+        )
+
+        self.assertEqual(result, CommitInfo(sha="abc123", message="", author=""))
+        self.assertEqual(len(warnings), 1)
+        self.assertEqual(warnings[0].source, "commit")
+        self.assertIn("page failed", warnings[0].message)
+
     def test_fetch_failure_returns_stub(self):
         """Should return stub CommitInfo and not raise when get_commit fails."""
         client = self._make_client()
         client.get_repo.return_value.get_commit.side_effect = RuntimeError("boom")
 
-        result = get_commit_context(client, "owner/repo", "deadbeef")
+        warnings: list = []
+        result = get_commit_context(
+            client, "owner/repo", "deadbeef", warnings=warnings
+        )
 
         self.assertEqual(result, CommitInfo(sha="deadbeef", message="", author=""))
+        self.assertEqual(warnings[0].source, "commit")
+        self.assertIn("boom", warnings[0].message)
 
     def test_get_repo_failure_propagates(self):
         """Should raise when client.get_repo fails - repo-level errors surface, not stubbed."""
@@ -109,6 +166,19 @@ class TestGetCommitContext(unittest.TestCase):
         result = get_commit_context(client, "owner/repo", "abc123")
 
         self.assertEqual(result.sha, "abc123")
+
+
+class TestGetCommitMessage(unittest.TestCase):
+    def test_failure_returns_empty_and_warns(self) -> None:
+        client = MagicMock()
+        client.get_repo.return_value.get_commit.side_effect = RuntimeError("boom")
+        warnings: list = []
+        self.assertEqual(
+            get_commit_message(client, "owner/repo", "abc123", warnings=warnings),
+            "",
+        )
+        self.assertEqual(warnings[0].source, "history")
+        self.assertIn("boom", warnings[0].message)
 
 
 if __name__ == "__main__":

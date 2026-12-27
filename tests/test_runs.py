@@ -4,10 +4,11 @@ import unittest
 from datetime import datetime
 from unittest.mock import MagicMock
 
+import httpx
 from github.GithubException import GithubException
 
-from ci_context.github.exceptions import RunNotFoundError
-from ci_context.github.runs import get_run, get_workflow_file, list_workflow_runs
+from ci_context.github.exceptions import AttemptNotFoundError, RunNotFoundError
+from ci_context.github.runs import get_run, list_workflow_runs
 from ci_context.models import WorkflowRunInfo
 
 
@@ -25,6 +26,7 @@ def _make_run_mock(**overrides: object) -> MagicMock:
         "run_attempt": 2,
         "run_started_at": datetime(2026, 1, 1, 10, 0, 0),
         "updated_at": datetime(2026, 1, 1, 11, 30, 0),
+        "path": ".github/workflows/ci.yml",
     }
     defaults.update(overrides)
     run = MagicMock()
@@ -56,6 +58,7 @@ class TestGetRun(unittest.TestCase):
         self.assertEqual(result.created_at, datetime(2026, 1, 1, 12, 0, 0))
         self.assertEqual(result.url, "https://github.com/owner/repo/actions/runs/12345")
         self.assertEqual(result.attempt, 2)
+        self.assertEqual(result.workflow_path, ".github/workflows/ci.yml")
         # The client must have been asked for the right repo and run id.
         client.get_repo.assert_called_once_with("owner/repo")
         client.get_repo.return_value.get_workflow_run.assert_called_once_with(12345)
@@ -131,6 +134,91 @@ class TestGetRun(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             get_run(client, "owner/repo", 12345)
 
+    def test_get_run_for_specific_attempt_uses_attempt_endpoint(self):
+        """--attempt must fetch that attempt's metadata, not latest via PyGithub."""
+        client = MagicMock()
+        response = MagicMock()
+        response.raise_for_status.return_value = None
+        response.json.return_value = {
+            "id": 12345,
+            "status": "completed",
+            "conclusion": "failure",
+            "name": "CI Pipeline",
+            "head_sha": "0123456789abcdef",
+            "event": "push",
+            "created_at": "2026-01-01T12:00:00Z",
+            "html_url": "https://github.com/owner/repo/actions/runs/12345",
+            "run_attempt": 1,
+            "run_started_at": "2026-01-01T10:00:00Z",
+            "updated_at": "2026-01-01T11:30:00Z",
+            "path": ".github/workflows/ci.yml",
+        }
+        client.get.return_value = response
+
+        result = get_run(client, "owner/repo", 12345, attempt=1)
+
+        self.assertEqual(result.id, 12345)
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.conclusion, "failure")
+        self.assertEqual(result.attempt, 1)
+        self.assertEqual(result.duration_seconds, 5400.0)
+        self.assertEqual(result.workflow_path, ".github/workflows/ci.yml")
+        self.assertEqual(result.created_at.year, 2026)
+        client.get.assert_called_once_with(
+            "/repos/owner/repo/actions/runs/12345/attempts/1"
+        )
+        client.get_repo.assert_not_called()
+
+    def test_get_run_for_missing_attempt_raises_attempt_not_found(self):
+        """A 404 on the attempt endpoint must not be reported as latest run."""
+        client = MagicMock()
+        response = MagicMock()
+        response.status_code = 404
+        client.get.return_value = response
+        response.raise_for_status.side_effect = httpx.HTTPStatusError(
+            "Not Found", request=MagicMock(), response=response
+        )
+
+        with self.assertRaises(AttemptNotFoundError) as ctx:
+            get_run(client, "owner/repo", 12345, attempt=9)
+        self.assertEqual(ctx.exception.attempt, 9)
+        self.assertIsInstance(ctx.exception.__cause__, httpx.HTTPStatusError)
+
+    def test_get_run_attempt_404_with_missing_run_raises_run_not_found(self):
+        """The attempt 404 must not hide that the run itself does not exist."""
+        client = MagicMock()
+        response = MagicMock()
+        response.status_code = 404
+        client.get.return_value = response
+        response.raise_for_status.side_effect = httpx.HTTPStatusError(
+            "Not Found", request=MagicMock(), response=response
+        )
+        client.get_repo.return_value.get_workflow_run.side_effect = GithubException(
+            404, {"message": "Not Found"}
+        )
+
+        with self.assertRaises(RunNotFoundError):
+            get_run(client, "owner/repo", 12345, attempt=1)
+
+    def test_get_run_for_attempt_propagates_non_404_error(self):
+        """Auth/rate-limit errors on the attempt endpoint stay visible."""
+        client = MagicMock()
+        response = MagicMock()
+        response.status_code = 429
+        client.get.return_value = response
+        response.raise_for_status.side_effect = httpx.HTTPStatusError(
+            "Rate limited", request=MagicMock(), response=response
+        )
+
+        with self.assertRaises(httpx.HTTPStatusError):
+            get_run(client, "owner/repo", 12345, attempt=1)
+
+    def test_get_run_for_attempt_rejects_zero(self):
+        client = MagicMock()
+        with self.assertRaises(ValueError):
+            get_run(client, "owner/repo", 12345, attempt=0)
+        client.get.assert_not_called()
+
 
 class TestListWorkflowRuns(unittest.TestCase):
     """Test list_workflow_runs workflow scoping, truncation and count clamping."""
@@ -193,48 +281,6 @@ class TestListWorkflowRuns(unittest.TestCase):
         client, _ = self._make_client_with_runs(runs)
         result = list_workflow_runs(client, "owner/repo", workflow_id=None, count=-5)
         self.assertEqual(result, [])
-
-
-class TestGetWorkflowFile(unittest.TestCase):
-    """Test get_workflow_file basename extraction and graceful None fallbacks."""
-
-    def _make_client(self) -> MagicMock:
-        """Return a mock client with an unconfigured get_workflow_run."""
-        return MagicMock()
-
-    def test_returns_path_basename(self):
-        """A full workflow path must be reduced to its basename (ci.yml)."""
-        client = self._make_client()
-        client.get_repo.return_value.get_workflow_run.return_value.path = (
-            ".github/workflows/ci.yml"
-        )
-        result = get_workflow_file(client, "owner/repo", 12345)
-        self.assertEqual(result, "ci.yml")
-
-    def test_none_path_returns_none(self):
-        """A run without a resolvable path must yield None, not crash."""
-        client = self._make_client()
-        client.get_repo.return_value.get_workflow_run.return_value.path = None
-        self.assertIsNone(get_workflow_file(client, "owner/repo", 12345))
-
-    def test_empty_path_returns_none(self):
-        """An empty-string path must be treated the same as None."""
-        client = self._make_client()
-        client.get_repo.return_value.get_workflow_run.return_value.path = ""
-        self.assertIsNone(get_workflow_file(client, "owner/repo", 12345))
-
-    def test_get_workflow_run_error_returns_none(self):
-        """An exception while fetching the run must degrade to None, not raise."""
-        client = self._make_client()
-        client.get_repo.return_value.get_workflow_run.side_effect = RuntimeError("boom")
-        self.assertIsNone(get_workflow_file(client, "owner/repo", 12345))
-
-    def test_get_repo_error_returns_none(self):
-        """Even a repo fetch failure must degrade to None for this best-effort lookup."""
-        client = self._make_client()
-        client.get_repo.side_effect = RuntimeError("repo fetch failed")
-        self.assertIsNone(get_workflow_file(client, "owner/repo", 12345))
-
 
 if __name__ == "__main__":
     unittest.main()
