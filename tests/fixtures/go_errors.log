@@ -7,6 +7,7 @@ go test -v ./...
 --- PASS: TestConfig (0.02s)
 === RUN   TestHandler
 panic: runtime error: index out of range [5] with length 3
+
 goroutine 1 [running]:
 github.com/example/app/pkg/handler.Process(0xc0001a2000, 0x3, 0x5)
 	/home/runner/work/app/pkg/handler/handler.go:87 +0x3a

@@ -32,9 +32,52 @@ class TestPythonTraceback(unittest.TestCase):
 
         tb = tracebacks[0]
         self.assertIn("invalid literal for int()", tb.message)
-        # Location comes from the first File+line pair in the block.
+        # Single-frame fixture: the innermost frame is also the only frame.
         self.assertEqual(tb.file_location, "src/parser.py:42")
         self.assertEqual(tb.confidence, "high")
+
+    def test_traceback_location_uses_innermost_frame(self) -> None:
+        """Multi-frame tracebacks should point at the frame that actually failed."""
+        log = (
+            "Traceback (most recent call last):\n"
+            '  File "/app/main.py", line 10, in <module>\n'
+            "    run()\n"
+            '  File "/app/service.py", line 42, in run\n'
+            "    return divide(1, 0)\n"
+            '  File "/app/mathutil.py", line 7, in divide\n'
+            "    return a / b\n"
+            "ZeroDivisionError: division by zero\n"
+        )
+        errors = extract_errors(log, language="python")
+        tracebacks = [e for e in errors if e.error_type == "Python Traceback"]
+        self.assertEqual(tracebacks[0].file_location, "/app/mathutil.py:7")
+        # The exception detail line is owned by the traceback block, not
+        # separately extracted by the bare-exception fallback.
+        self.assertEqual(len(errors), 1)
+
+    def test_bare_python_exception_is_extracted(self) -> None:
+        """A single exception line without a Traceback header must not vanish."""
+        for line, class_name in (
+            ("ValueError: invalid literal for int()", "ValueError"),
+            ("RuntimeError: boom", "RuntimeError"),
+            ("TypeError: unsupported operand type(s)", "TypeError"),
+            ("SyntaxError: invalid syntax", "SyntaxError"),
+            ("Exception: boom", "Exception"),
+            ("StopIteration: no more items", "StopIteration"),
+            ("ExceptionGroup: multiple failures", "ExceptionGroup"),
+        ):
+            with self.subTest(line=line):
+                errors = extract_errors(line)
+                self.assertEqual(len(errors), 1)
+                self.assertEqual(errors[0].error_type, "Python exception")
+                self.assertIn(class_name, errors[0].message)
+                self.assertIn(line.split(":", 1)[1].strip(), errors[0].message)
+
+    def test_explicit_node_language_still_extracts_bare_type_error(self) -> None:
+        """With language='node' the context guard is unnecessary."""
+        errors = extract_errors("TypeError: boom", language="node")
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0].error_type, "Error + stack (Node.js)")
 
     def test_extracts_module_not_found_error(self) -> None:
         """ModuleNotFoundError extracted with no location, confidence=medium."""
@@ -85,6 +128,35 @@ class TestPythonTraceback(unittest.TestCase):
         # But we should still have a substantial number extracted.
         self.assertGreaterEqual(len(errors), 8)
 
+    def test_later_single_line_error_still_sorts_first(self) -> None:
+        """A later FAILED line must not be pushed behind an earlier block."""
+        log = (
+            "Traceback (most recent call last):\n"
+            '  File "src/a.py", line 1, in f\n'
+            "    boom()\n"
+            "ValueError: old traceback\n"
+            "\n"
+            "FAILED tests/test_x.py::test_a - AssertionError: nope\n"
+        )
+        errors = extract_errors(log)
+        self.assertEqual(errors[0].error_type, "FAILED (pytest)")
+        self.assertEqual(errors[1].error_type, "Python Traceback")
+
+    def test_cap_keeps_the_most_recent_single_line_error(self) -> None:
+        """The 10-error cap must not drop a newer line after many tracebacks."""
+        blocks = [
+            "Traceback (most recent call last):\n"
+            '  File "src/a.py", line 1, in f\n'
+            "    boom()\n"
+            f"ValueError: old {index}"
+            for index in range(11)
+        ]
+        log = "\n\n".join(blocks) + "\n\nValueError: the most recent failure\n"
+        errors = extract_errors(log)
+        self.assertEqual(len(errors), 10)
+        self.assertEqual(errors[0].error_type, "Python exception")
+        self.assertEqual(errors[0].message, "ValueError: the most recent failure")
+
 
 class TestNodeErrors(unittest.TestCase):
     """Node.js-specific error patterns: Error+stack, Jest FAIL, npm ERR!."""
@@ -102,6 +174,51 @@ class TestNodeErrors(unittest.TestCase):
         # Location from "at Object.<anonymous> (/home/runner/project/src/index.js:10:25)".
         self.assertEqual(err.file_location, "/home/runner/project/src/index.js:10")
         self.assertEqual(err.confidence, "high")
+
+    def test_extracts_type_error_with_stack(self) -> None:
+        """Common JS subclasses such as TypeError must not be claimed by Java."""
+        log = (
+            "TypeError: Cannot read properties of undefined (reading 'x')\n"
+            "    at Object.<anonymous> (/home/runner/project/src/index.js:10:25)\n"
+        )
+        errors = extract_errors(log)
+        self.assertEqual(len(errors), 1)
+        err = errors[0]
+        self.assertEqual(err.error_type, "Error + stack (Node.js)")
+        self.assertIn("Cannot read properties of undefined", err.message)
+        self.assertEqual(err.file_location, "/home/runner/project/src/index.js:10")
+
+    def test_bare_type_error_without_stack_is_not_claimed_by_node(self) -> None:
+        """Default extraction gives a bare shared name to Python, not Node."""
+        errors = extract_errors("TypeError: unsupported operand type(s)")
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0].error_type, "Python exception")
+
+    def test_stackless_node_only_names_remain_node(self) -> None:
+        """Common stackless Node errors must not be lost or called Python."""
+        for line in (
+            "Error: something went wrong",
+            "ReferenceError: x is not defined",
+            "RangeError: Invalid array length",
+            "EvalError: boom",
+            "URIError: malformed URI",
+            "AggregateError: multiple errors",
+        ):
+            with self.subTest(line=line):
+                errors = extract_errors(line)
+                self.assertEqual(len(errors), 1)
+                self.assertEqual(errors[0].error_type, "Error + stack (Node.js)")
+
+    def test_node_error_mentioning_exit_code_with_stack_stays_node(self) -> None:
+        """A JS stack must outrank shell-exit wording in the message."""
+        log = (
+            "Error: process exited with code 2\n"
+            "    at Object.<anonymous> (/app/src/index.js:10:5)\n"
+        )
+        errors = extract_errors(log)
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0].error_type, "Error + stack (Node.js)")
+        self.assertEqual(errors[0].file_location, "/app/src/index.js:10")
 
     def test_extracts_jest_fail(self) -> None:
         """Jest FAIL line extracted with test path as location."""
@@ -182,8 +299,9 @@ class TestJavaErrors(unittest.TestCase):
         self.assertGreaterEqual(len(exceptions), 1)
 
         err = exceptions[0]
-        # extract_message returns group(1) — the fully-qualified exception class.
+        # The message keeps both the exception class and its diagnostic text.
         self.assertIn("ServiceException", err.message)
+        self.assertIn("connection failed to database host", err.message)
         # Location from the first "at" frame with a source file reference.
         self.assertEqual(err.file_location, "DatabaseService.java:42")
         self.assertEqual(err.confidence, "high")
@@ -336,6 +454,27 @@ class TestMixedLanguageExtraction(unittest.TestCase):
         self.assertGreaterEqual(
             len(sh_types), 1, "Expected at least one Shell/generic error type",
         )
+
+    def test_default_path_does_not_mix_language_patterns(self) -> None:
+        """The default call (no language) must yield the same types as the filter."""
+        cases = {
+            "python_traceback.log": "python",
+            "node_errors.log": "node",
+            "go_errors.log": "go",
+            "java_errors.log": "java",
+        }
+        for fixture, language in cases.items():
+            with self.subTest(fixture=fixture):
+                log = _load_fixture(fixture)
+                default_types = {e.error_type for e in extract_errors(log)}
+                filtered_types = {
+                    e.error_type for e in extract_errors(log, language=language)
+                }
+                self.assertEqual(default_types, filtered_types)
+
+    def test_go_fail_line_is_not_jest(self) -> None:
+        log = _load_fixture("go_errors.log")
+        self.assertNotIn("Jest FAIL", {e.error_type for e in extract_errors(log)})
 
     def test_language_filter_go_only(self) -> None:
         """language='go' on a mixed Go+Java log returns only Go patterns."""
@@ -519,6 +658,12 @@ class TestGenericCIPatterns(unittest.TestCase):
 
         err = gha_errs[0]
         self.assertIn("exit code 1", err.message)
+
+    def test_error_prefixed_gha_message_is_not_claimed_by_node(self) -> None:
+        """"Error: ... exit code N" without a stack still belongs to GHA/shell."""
+        errors = extract_errors("Error: Process completed with exit code 1.")
+        self.assertEqual(len(errors), 1)
+        self.assertEqual(errors[0].error_type, "GHA exit code")
 
     def test_extracts_git_fatal_error(self) -> None:
         """git fatal: line is extracted with the diagnostic message."""

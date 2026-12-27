@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
+from typing import Literal
 
 
 @dataclass
@@ -28,6 +29,16 @@ class ErrorPattern:
     # from the start. Useful for formats where the line after the start
     # contains the location (e.g. ruff's "--> file:line:col" arrow line).
     block_size: int = 1
+    # Optional content-based terminator. When set, the block ends on the first
+    # later line matching this pattern (the end_condition is then ignored).
+    end_pattern: re.Pattern[str] | None = None
+    # Optional guard: the block is only accepted when it matches this pattern.
+    # Prevents broad single-line patterns from claiming another language's
+    # exception line (e.g. Python's ValueError matching the Java rule).
+    context_pattern: re.Pattern[str] | None = None
+    # Some formats (Python tracebacks) need the innermost frame, which is the
+    # last "File ..., line ..." occurrence rather than the first.
+    location_select: Literal["first", "last"] = "first"
 
     def matches_start(self, line: str) -> bool:
         """Check if a line starts a new error block."""
@@ -50,9 +61,10 @@ class ErrorPattern:
         """Extract file:line location from a matched block, if present."""
         if self.location_pattern is None:
             return None
-        m = self.location_pattern.search(block)
-        if not m:
+        matches = list(self.location_pattern.finditer(block))
+        if not matches:
             return None
+        m = matches[-1] if self.location_select == "last" else matches[0]
         # Patterns with 2 groups (file + line) are formatted as "file:line";
         # single-group patterns return the group value directly.
         if m.lastindex == 2:
@@ -95,6 +107,7 @@ register(
         message_pattern=re.compile(r"^\w*(?:Error|Exception):\s*(.+)$", re.MULTILINE),
         location_pattern=re.compile(r'File "(.+?)", line (\d+)'),
         end_condition="blank_line",
+        location_select="last",
     )
 )
 
@@ -171,6 +184,27 @@ register(
     )
 )
 
+# Bare Python exception line: py_compile, logging, or a wrapper can print
+# "ValueError: ..." without a preceding Traceback header. Keep this after the
+# more specific Python patterns so ModuleNotFoundError/ImportError still win.
+_PY_EXCEPTION_NAME = (
+    r"(?:[A-Za-z_]\w*(?:Error|Exception)|Exception|ExceptionGroup|"
+    r"BaseExceptionGroup|StopIteration|StopAsyncIteration|GeneratorExit|"
+    r"KeyboardInterrupt|SystemExit)"
+)
+register(
+    ErrorPattern(
+        name="Python exception",
+        language="python",
+        start_pattern=re.compile(rf"^{_PY_EXCEPTION_NAME}:\s"),
+        message_pattern=re.compile(
+            rf"^({_PY_EXCEPTION_NAME}:\s*.+)$", re.MULTILINE
+        ),
+        location_pattern=None,
+        end_condition="next_start",
+    )
+)
+
 # ---------------------------------------------------------------------------
 # Built-in Go error patterns
 # ---------------------------------------------------------------------------
@@ -185,7 +219,13 @@ register(
         start_pattern=re.compile(r"^panic:"),
         message_pattern=re.compile(r"^panic:\s*(.+)$", re.MULTILINE),
         location_pattern=re.compile(r"(.+\.go):(\d+)\s+\+0x[0-9a-fA-F]+"),
-        end_condition="blank_line",
+        end_condition="eof",
+        # Real Go panic output puts a blank line between the panic message and
+        # the goroutine stack. Stop at the next test/build boundary instead.
+        end_pattern=re.compile(
+            r"^(?:exit status\b|FAIL(?:\s|$)|PASS(?:\s|$)|ok\s+\S+|"
+            r"=== RUN\b|--- (?:FAIL|PASS|SKIP)\b)"
+        ),
     )
 )
 
@@ -222,11 +262,19 @@ register(
             r"^[\w.$]+(?:Exception|Error|Throwable):\s"
         ),
         message_pattern=re.compile(
-            r"^([\w.$]+(?:Exception|Error|Throwable)):\s*(.+)$",
+            r"^([\w.$]+(?:Exception|Error|Throwable):\s*.+)$",
             re.MULTILINE,
         ),
         location_pattern=re.compile(r"at\s+[\w.$]+\.\w+\(([\w.]+):(\d+)\)"),
         end_condition="blank_line",
+        # A bare "ValueError: ..." or "TypeError: ..." line belongs to Python
+        # or Node, not Java. Accept Java only when the exception is
+        # package-qualified or the block contains a Java stack frame.
+        context_pattern=re.compile(
+            r"^(?:[A-Za-z_$][\w$]*\.)+[A-Za-z_$][\w$]*(?:Exception|Error|Throwable):|"
+            r"^\s*at\s+[\w.$<>]+\([\w.]+\.java:\d+\)",
+            re.MULTILINE,
+        ),
     )
 )
 
@@ -352,16 +400,58 @@ register(
 # the location regex targets the first stack frame with a parenthesised
 # source location (e.g. "at Object.<anonymous> (/path/file.js:10:25)"),
 # formatted as "file:line" via the 2-group extraction logic.
+#
+# Node-only names (plain Error, ReferenceError, RangeError, ...) are accepted
+# without a stack: wrappers/logging often print only ``err.toString()``.
 register(
     ErrorPattern(
         name="Error + stack (Node.js)",
         language="node",
-        start_pattern=re.compile(r"^(?:Uncaught )?Error:"),
+        start_pattern=re.compile(
+            r"^(?:Uncaught )?(?:Error|ReferenceError|RangeError|"
+            r"EvalError|URIError|AggregateError):"
+        ),
         message_pattern=re.compile(
-            r"^(?:Uncaught )?Error:\s*(.+)$", re.MULTILINE
+            r"^(?:Uncaught )?(?:Error|ReferenceError|RangeError|"
+            r"EvalError|URIError|AggregateError):\s*(.+)$",
+            re.MULTILINE,
         ),
         location_pattern=re.compile(r"at .+?\((.+?):(\d+):\d+\)"),
         end_condition="blank_line",
+        # Node-only names are accepted without a stack, except when the bare
+        # line is a shell/GHA exit message. A JS stack or "Uncaught" prefix
+        # always wins, even when the Node message itself mentions an exit code.
+        context_pattern=re.compile(
+            r"^\s*at\s+.+?:\d+:\d+|"
+            r"^Uncaught\s+(?:Error|ReferenceError|RangeError|EvalError|"
+            r"URIError|AggregateError):|"
+            r"^(?:Error|ReferenceError|RangeError|EvalError|URIError|"
+            r"AggregateError):(?!.*(?:exited with code|exit code)\s*\d+)",
+            re.MULTILINE,
+        ),
+    )
+)
+
+# TypeError and SyntaxError exist in both Python and Node. Only claim them for
+# Node when a JS stack frame or an explicit "Uncaught" prefix is present;
+# otherwise the Python bare-exception pattern handles the line.
+register(
+    ErrorPattern(
+        name="Error + stack (Node.js)",
+        language="node",
+        start_pattern=re.compile(
+            r"^(?:Uncaught )?(?:TypeError|SyntaxError):"
+        ),
+        message_pattern=re.compile(
+            r"^(?:Uncaught )?(?:TypeError|SyntaxError):\s*(.+)$",
+            re.MULTILINE,
+        ),
+        location_pattern=re.compile(r"at .+?\((.+?):(\d+):\d+\)"),
+        end_condition="blank_line",
+        context_pattern=re.compile(
+            r"^Uncaught\s+(?:TypeError|SyntaxError):|^\s*at\s+.+?:\d+:\d+",
+            re.MULTILINE,
+        ),
     )
 )
 
@@ -372,7 +462,9 @@ register(
     ErrorPattern(
         name="Jest FAIL",
         language="node",
-        start_pattern=re.compile(r"^\s*FAIL\s+"),
+        # Jest points at a JS/TS test file. Without this anchor, Go test
+        # output such as "FAIL\tgithub.com/org/pkg 0.034s" is also matched.
+        start_pattern=re.compile(r"^\s*FAIL\s+\S+\.(?:[cm]?[jt]sx?)(?:\s|$)"),
         message_pattern=re.compile(r"^\s*FAIL\s+(.+)$", re.MULTILINE),
         location_pattern=re.compile(r"^\s*FAIL\s+(\S+)"),
         end_condition="next_start",
