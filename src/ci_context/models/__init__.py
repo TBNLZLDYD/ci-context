@@ -240,6 +240,16 @@ class RunComparison:
     warnings: list[ReportWarning] = field(default_factory=list)
 
 
+@dataclass
+class OfflineReport:
+    """Errors extracted from a local log without any GitHub context."""
+
+    source: str
+    encoding: str
+    language: str | None
+    errors: list[ExtractedError] = field(default_factory=list)
+    mode: str = "offline"
+    schema_version: str = "1.0"
 
 
 __all__ = [
@@ -252,6 +262,7 @@ __all__ = [
     "FailureReport",
     "HistoryReport",
     "JobLogCoverage",
+    "OfflineReport",
     "PRInfo",
     "PatternAggregate",
     "PatternCoverage",

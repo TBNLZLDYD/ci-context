@@ -7,6 +7,10 @@ from dataclasses import dataclass
 
 # Precompiled regex patterns
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+# Shared marker format for the bounded head+tail window used by both job log
+# downloads and offline local logs.
+TRUNCATION_MARKER = "... ({detail}) ..."
 # Matches GHA timestamp prefixes: with/without microseconds, with Z or offset.
 # Leading \s* tolerates indented lines that appear in some GHA log formats.
 GHA_TIMESTAMP_RE = re.compile(
@@ -48,7 +52,7 @@ def normalize(raw_log: str) -> list[NormalizedLine]:
     Returns:
         List of NormalizedLine (blank lines are collapsed but still preserved)
     """
-    lines = raw_log.split("\n")
+    lines = raw_log.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     result: list[NormalizedLine] = []
     last_was_empty = False
 
@@ -97,3 +101,29 @@ def normalize_to_text(raw_log: str) -> str:
     """
     normalized = normalize(raw_log)
     return "\n".join(line.content for line in normalized)
+
+
+def truncate_log(raw_log: str) -> str:
+    """Bound very large logs to a head+tail window with an explicit marker.
+
+    A log is oversized when it exceeds 10 MB *or* 2000 lines (OR, not AND, so
+    a few huge lines are also bounded). Line-heavy logs keep the first and last
+    1000 lines; otherwise head/tail are cut at 5 MB each.
+    """
+    raw_log = raw_log.replace("\r\n", "\n").replace("\r", "\n")
+    lines = raw_log.split("\n")
+    if len(raw_log) > 10 * 1024 * 1024 or len(lines) > 2000:
+        if len(lines) > 2000:
+            skipped = len(lines) - 2000
+            return "\n".join(
+                [
+                    *lines[:1000],
+                    TRUNCATION_MARKER.format(detail=f"skipped {skipped} lines"),
+                    *lines[-1000:],
+                ]
+            )
+        head = raw_log[: 5 * 1024 * 1024]
+        tail = raw_log[-5 * 1024 * 1024 :]
+        marker = TRUNCATION_MARKER.format(detail="truncated, log > 10 MB")
+        return head + "\n" + marker + "\n" + tail
+    return raw_log

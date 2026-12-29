@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 
+from ci_context.analysis.fingerprint import compute_fingerprint
 from ci_context.models import (
     ChangedFile,
     CommitInfo,
@@ -13,6 +14,7 @@ from ci_context.models import (
     FailureReport,
     HistoryReport,
     JobLogCoverage,
+    OfflineReport,
     PatternMatch,
     PatternReport,
     PRInfo,
@@ -242,3 +244,23 @@ def render_comparison_json(comparison: RunComparison) -> str:
     return json.dumps(payload, indent=2, ensure_ascii=False)
 
 
+def render_offline_json(report: OfflineReport) -> str:
+    """Stable offline-only JSON; no GitHub context fields are fabricated."""
+    errors = []
+    for error in report.errors:
+        payload = _error_to_dict(error)
+        payload["fingerprint"] = compute_fingerprint(error)
+        errors.append(payload)
+    result = {
+        "mode": report.mode,
+        "schema_version": report.schema_version,
+        "source": report.source,
+        "encoding": report.encoding,
+        "language": report.language,
+        "error_count": len(errors),
+        "errors": errors,
+        "message": (
+            "" if errors else "No known error patterns matched this log."
+        ),
+    }
+    return json.dumps(result, indent=2, ensure_ascii=False)

@@ -9,6 +9,7 @@ from datetime import datetime
 import httpx
 from github.WorkflowJob import WorkflowJob as PyGithubWorkflowJob
 
+from ci_context.analysis.normalizer import truncate_log
 from ci_context.github.client import GitHubClient
 
 logger = logging.getLogger(__name__)
@@ -21,9 +22,6 @@ FAILURE_CONCLUSIONS = {"failure", "timed_out", "startup_failure"}
 # rate denominator. Queued/in-progress, cancelled, skipped, neutral, stale and
 # action_required runs are deliberately excluded.
 RATE_ELIGIBLE_CONCLUSIONS = FAILURE_CONCLUSIONS | {"success"}
-
-# Consistent truncation marker format: ... (detail) ...
-TRUNCATION_MARKER = "... ({detail}) ..."
 
 
 @dataclass
@@ -260,28 +258,7 @@ def fetch_job_log_result(
         if not raw_log.strip():
             return LogFetchResult("No log output available for this job")
 
-        # Truncate large logs: keep first 1000 + last 1000 lines.
-        # Use OR logic — a log that exceeds 10MB OR has >2000 lines needs truncation;
-        # AND logic would miss logs with few very long lines.
-        lines = raw_log.split("\n")
-        if len(raw_log) > 10 * 1024 * 1024 or len(lines) > 2000:
-            if len(lines) > 2000:
-                skipped = len(lines) - 2000
-                raw_log = "\n".join(
-                    [
-                        *lines[:1000],
-                        TRUNCATION_MARKER.format(detail=f"skipped {skipped} lines"),
-                        *lines[-1000:],
-                    ]
-                )
-            else:
-                # Few lines but huge payload; keep head+tail by character count
-                head = raw_log[: 5 * 1024 * 1024]
-                tail = raw_log[-5 * 1024 * 1024 :]
-                marker = TRUNCATION_MARKER.format(detail="truncated, log > 10 MB")
-                raw_log = head + "\n" + marker + "\n" + tail
-
-        return LogFetchResult(raw_log)
+        return LogFetchResult(truncate_log(raw_log))
 
     except httpx.HTTPStatusError as e:
         # Distinguish common status codes for better diagnostics

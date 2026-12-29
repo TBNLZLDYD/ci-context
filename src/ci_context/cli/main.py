@@ -17,9 +17,11 @@ app = typer.Typer(
 # Register sub-command groups (imported lazily to avoid circular deps at import time)
 from ci_context.cli.cache import cache_app  # noqa: E402
 from ci_context.cli.gh import gh_app  # noqa: E402
+from ci_context.cli.log import LogCommand, log_command  # noqa: E402
 
 app.add_typer(gh_app, name="gh")
 app.add_typer(cache_app, name="cache")
+app.command("log", cls=LogCommand)(log_command)
 
 
 def version_callback(value: bool) -> None:
