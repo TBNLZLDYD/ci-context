@@ -50,7 +50,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Analyze failed run
-        uses: TBNLZLDYD/ci-context@v0.4.0
+        uses: TBNLZLDYD/ci-context@v0.4.1
         with:
           run-id: ${{ github.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
@@ -320,7 +320,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Analyze failed run
-        uses: TBNLZLDYD/ci-context@v0.4.0
+        uses: TBNLZLDYD/ci-context@v0.4.1
         with:
           run-id: ${{ github.run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}

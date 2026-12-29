@@ -6,7 +6,7 @@ This file provides guidance to coding agents (Kimi Code, Claude Code, etc.) when
 
 **ci-context** is a Python CLI tool that, given a failed GitHub Actions run ID, fetches and synthesizes all relevant context (errors, commit diff, PR reviews, history patterns) into a single readable report. Deterministic, zero AI dependency, local-first.
 
-## Current Status: 0.4.0
+## Current Status: 0.4.1
 
 The PRD's 0.2.0–0.4.0 scope is implemented and wired: automatic run selection,
 cache trends/comparison, offline log analysis, Markdown/PR-comment sharing,
@@ -19,7 +19,9 @@ PR comment created→updated idempotency with no masking of the original
 failure. The original end-to-end run used a local composite-action copy of the
 verified working tree; a later smoke test (2026-12-29, private repo
 `TBNLZLDYD/ci-context-smoke-20261229-133452`, run 52457983664) verified the
-published `@v0.4.0` tag form. There is no
+published `@v0.4.0` tag form. 0.4.1 is a packaging/metadata patch: the Action
+carries Marketplace-ready metadata and docs/examples reference `@v0.4.1`;
+CLI behaviour is unchanged. There is no
 `architecture.md`; this file, the README, and `docs/PRD.md` are the current
 sources of truth.
 

@@ -2,7 +2,9 @@
 
 All notable changes to ci-context are documented here.
 
-## [Unreleased]
+## [0.4.1] - 2026-12-29
+
+Packaging and metadata patch; CLI behaviour is unchanged from 0.4.0.
 
 - Prepared the composite Action for a GitHub Marketplace listing: the top-level
   description is now under the 125-character limit, `author` and `branding`
@@ -10,6 +12,8 @@ All notable changes to ci-context are documented here.
   because the action checkout is not the caller's workspace.
 - The Action usage comment now shows the verified separate `report` job form.
 - README (English and Chinese) opens with the GitHub Action quick start.
+- Documented the smoke test of the published `@v0.4.0` Action; the README and
+  examples now reference `@v0.4.1`.
 
 ## [0.4.0] - 2026-12-29
 
@@ -84,8 +88,9 @@ This release consolidates the complete PRD scope planned for 0.2.0, 0.3.0 and
   comment being created then updated in place (exactly one marked comment).
 - The temporary verification used the current uncommitted working tree copied
   into the private repository as a local composite action. The remote
-  `uses: TBNLZLDYD/ci-context@v0.4.0` tag form should be smoke-tested after
-  the release tag is published.
+  `uses: TBNLZLDYD/ci-context@v0.4.0` tag form was smoke-tested afterwards
+  (run 52457983664): the failing test job stayed failed, the report job
+  succeeded, and the Step Summary contained the full report.
 
 ### Known limitations
 

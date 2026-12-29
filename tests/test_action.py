@@ -191,11 +191,11 @@ class TestExampleWorkflow(unittest.TestCase):
         job_header = report_job.split("steps:", 1)[0]
         self.assertIn("needs: test", job_header)
         self.assertIn("if: failure()", job_header)
-        step = _step_block(self.text, "ci-context@v0.4.0")
+        step = _step_block(self.text, "ci-context@v0.4.1")
         # Inside a dedicated failure-only job no earlier step has failed, so a
         # step-level `if: failure()` would evaluate false and skip the report.
         self.assertNotIn("if:", step)
-        self.assertRegex(step, r"uses:\s+\S+/ci-context@v0\.4\.0")
+        self.assertRegex(step, r"uses:\s+\S+/ci-context@v0\.4\.1")
         self.assertIn("run-id: ${{ github.run_id }}", step)
         self.assertIn("github-token: ${{ secrets.GITHUB_TOKEN }}", step)
         self.assertIn("repo: ${{ github.repository }}", step)
@@ -204,7 +204,7 @@ class TestExampleWorkflow(unittest.TestCase):
     def test_report_runs_after_a_failing_job_and_does_not_mask_it(self):
         self.assertIn("needs: test", self.code)
         self.assertGreaterEqual(self.code.count("if: failure()"), 1)
-        self.assertLess(self.code.index("Run tests"), self.code.index("ci-context@v0.4.0"))
+        self.assertLess(self.code.index("Run tests"), self.code.index("ci-context@v0.4.1"))
         self.assertNotIn("continue-on-error", self.code)
         self.assertNotIn("always()", self.code)
         for forbidden in ("|| true", "|| :", "exit 0"):
