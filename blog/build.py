@@ -222,7 +222,8 @@ def main() -> None:
     (SITE / "assets").mkdir(parents=True, exist_ok=True)
 
     posts: list[tuple[str, dict[str, str]]] = []
-    for path in sorted(POSTS.glob("*.md")):
+    # Newest first on the index; date-prefixed filenames sort chronologically.
+    for path in sorted(POSTS.glob("*.md"), reverse=True):
         raw = path.read_text(encoding="utf-8")
         meta = extract_frontmatter(raw)
         meta["_body"] = strip_frontmatter(raw)

@@ -58,7 +58,8 @@ This release consolidates the complete PRD scope planned for 0.2.0, 0.3.0 and
 - Built-in Rust, C#, Ruby and PHP patterns with realistic fixtures and
   positive/negative/isolation tests.
 - Documentation updated across README (English and Chinese), EXAMPLES, AGENTS
-  and this changelog.
+  and this changelog. A 0.4.0 release post was added to the blog
+  (`blog/_posts/2026-12-29-ci-context-0-4-0.md`).
 
 ### Verification
 
@@ -73,10 +74,9 @@ This release consolidates the complete PRD scope planned for 0.2.0, 0.3.0 and
   writing every Markdown section to a real Step Summary, and a real PR
   comment being created then updated in place (exactly one marked comment).
 - The temporary verification used the current uncommitted working tree copied
-  into the private repository as a local composite action. The published
-  `uses: TBNLZLDYD/ci-context@v0.4.0` remote-tag form remains untested until
-  the original repository is committed, tagged and released, which requires
-  the user's approval.
+  into the private repository as a local composite action. The remote
+  `uses: TBNLZLDYD/ci-context@v0.4.0` tag form should be smoke-tested after
+  the release tag is published.
 
 ### Known limitations
 
