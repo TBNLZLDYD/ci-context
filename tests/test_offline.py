@@ -761,7 +761,11 @@ class TestLogUsageExitCodes(unittest.TestCase):
     def test_help_still_exits_zero(self) -> None:
         result = _invoke_cli(["log", "--help"])
         self.assertEqual(result.exit_code, 0)
-        self.assertIn("--encoding", result.output)
+        # Rich can style each option-name fragment separately (for example
+        # "--" and "encoding" with ANSI resets between them), so assert against
+        # escape-free text rather than the colored terminal representation.
+        clean_output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+        self.assertIn("--encoding", clean_output)
 
 
 if __name__ == "__main__":
