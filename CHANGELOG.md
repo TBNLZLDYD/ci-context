@@ -73,7 +73,7 @@ This release consolidates the complete PRD scope planned for 0.2.0, 0.3.0 and
 ### Verification
 
 - Automated gates: full pytest suite, `ruff check .`, `mypy src/`.
-- Real GitHub verification recorded in `docs/VALIDATION.md`: an initial
+- Real GitHub verification: an initial
   read-only smoke on the existing repository (including expired-log HTTP 410
   degradation), followed by a private temporary repository created at the
   user's request. The temporary repository verified live failed-run error

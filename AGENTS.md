@@ -143,16 +143,14 @@ None currently known. The 2026-12-27 audit fixes are covered by the test suite (
 
 - NFR-9 was exercised in the private temporary repository
   `TBNLZLDYD/ci-context-e2e-20261229-1240` (run 52451024107 / push run
-  52451457881), which was deleted after verification. Evidence and caveats
-  are recorded in `docs/VALIDATION.md`.
+  52451457881), which was deleted after verification.
 - The e2e used `uses: ./ci-context-action` with the current working tree copied
   into the temp repo, before the 0.4.0 commits and release tag existed. The
   published `@v0.4.0` tag was smoke-tested afterwards in the private temp repo
   `TBNLZLDYD/ci-context-smoke-20261229-133452` (run 52457983664; private temp
   repo, still present because the current `gh` token lacks `delete_repo`):
   `test` failed as intended, `report` succeeded, the overall run stayed
-  `failure`, and the Step Summary held the full report. Details are in
-  `docs/VALIDATION.md`.
+  `failure`, and the Step Summary held the full report.
 - A real run found that putting `if: failure()` on the Action step inside a
   dedicated `needs` job skips it (no earlier step failed in that job). The
   example and docs now put the condition on the job only; `tests/test_action.py`
