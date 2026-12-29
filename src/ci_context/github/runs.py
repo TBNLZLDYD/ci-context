@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import UTC, datetime
 from itertools import islice
 
@@ -12,6 +13,8 @@ from github.WorkflowRun import WorkflowRun as PyGithubWorkflowRun
 from ci_context.github.client import GitHubClient
 from ci_context.github.exceptions import AttemptNotFoundError, RunNotFoundError
 from ci_context.models import WorkflowRunInfo
+
+logger = logging.getLogger(__name__)
 
 
 def get_run(
@@ -43,7 +46,16 @@ def get_run(
     if attempt is not None:
         if attempt < 1:
             raise ValueError("attempt must be at least 1")
-        return _get_run_attempt(client, owner_repo, run_id, attempt)
+        cached = _read_cached_run(run_id, owner_repo, attempt)
+        if cached is not None:
+            return cached
+        run_info = _get_run_attempt(client, owner_repo, run_id, attempt)
+        _write_cached_run(run_info, owner_repo, attempt)
+        return run_info
+
+    cached = _read_cached_run(run_id, owner_repo, None)
+    if cached is not None:
+        return cached
 
     repo = client.get_repo(owner_repo)
     try:
@@ -59,7 +71,41 @@ def get_run(
             raise RunNotFoundError(run_id, owner_repo) from e
         raise
 
-    return _to_workflow_run_info(run)
+    run_info = _to_workflow_run_info(run)
+    _write_cached_run(run_info, owner_repo, None)
+    return run_info
+
+
+def _read_cached_run(
+    run_id: int, owner_repo: str, attempt: int | None
+) -> WorkflowRunInfo | None:
+    """Best-effort run-metadata cache read; a cache problem is only a miss."""
+    try:
+        from ci_context.cache import db as cache_db
+
+        return cache_db.get_run_metadata(run_id, owner_repo, attempt=attempt)
+    except Exception as exc:
+        logger.warning("Run metadata cache read failed for %s#%d: %s", owner_repo, run_id, exc)
+        return None
+
+
+def _write_cached_run(
+    run_info: WorkflowRunInfo, owner_repo: str, attempt: int | None
+) -> None:
+    """Cache completed runs only so an in-progress snapshot cannot go stale."""
+    if run_info.status != "completed":
+        return
+    try:
+        from ci_context.cache import db as cache_db
+
+        cache_db.store_run_metadata(run_info.id, owner_repo, run_info, attempt=attempt)
+    except Exception as exc:
+        logger.warning(
+            "Run metadata cache write failed for %s#%d: %s",
+            owner_repo,
+            run_info.id,
+            exc,
+        )
 
 
 def _get_run_attempt(
@@ -147,6 +193,8 @@ def list_workflow_runs(
     owner_repo: str,
     workflow_id: int | str | None = None,
     count: int = 30,
+    *,
+    head_sha: str | None = None,
 ) -> list[WorkflowRunInfo]:
     """
     Get recent workflow runs.
@@ -158,6 +206,8 @@ def list_workflow_runs(
             GitHub does not accept the workflow display name. None lists runs
             across ALL workflows.
         count: Number of runs to return
+        head_sha: Optional commit SHA filter. Used by ``gh pr`` to keep the
+            candidate set on the PR's current head only.
 
     Returns:
         List of WorkflowRunInfo, sorted by created_at descending
@@ -173,12 +223,26 @@ def list_workflow_runs(
         # workflow (no workflow scoping). Callers that want a single workflow's
         # history must pass an explicit workflow_id — _build_history does so
         # to keep history scoped to the same workflow file.
-        runs = repo.get_workflow_runs()
+        runs = (
+            repo.get_workflow_runs(head_sha=head_sha)
+            if head_sha is not None
+            else repo.get_workflow_runs()
+        )
     elif isinstance(workflow_id, int):
-        runs = repo.get_workflow(workflow_id).get_runs()
+        workflow = repo.get_workflow(workflow_id)
+        runs = (
+            workflow.get_runs(head_sha=head_sha)
+            if head_sha is not None
+            else workflow.get_runs()
+        )
     else:
         # workflow_id is a filename (GitHub accepts only ID or filename)
-        runs = repo.get_workflow(workflow_id).get_runs()
+        workflow = repo.get_workflow(workflow_id)
+        runs = (
+            workflow.get_runs(head_sha=head_sha)
+            if head_sha is not None
+            else workflow.get_runs()
+        )
 
     # islice stops pagination as soon as `count` runs are collected; list(runs)
     # would otherwise materialize every page before slicing.

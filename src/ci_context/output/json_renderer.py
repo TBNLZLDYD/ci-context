@@ -8,14 +8,17 @@ from datetime import UTC, datetime
 from ci_context.models import (
     ChangedFile,
     CommitInfo,
+    CompareError,
     ExtractedError,
     FailureReport,
     HistoryReport,
     JobLogCoverage,
     PatternMatch,
+    PatternReport,
     PRInfo,
     ReportWarning,
     ReviewComment,
+    RunComparison,
     WorkflowRunInfo,
 )
 
@@ -160,3 +163,82 @@ def render_json(report: FailureReport) -> str:
     # ensure_ascii=False keeps non-ASCII log content (e.g. Chinese error text)
     # readable instead of escaped; indent=2 for diff-friendly, human-readable output.
     return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def render_patterns_json(report: PatternReport) -> str:
+    """Stable JSON for the cache-only repeated-error view."""
+    coverage = report.coverage
+    payload = {
+        "schema_version": "1.0",
+        "repo": report.repo,
+        "filters": {"workflow": report.workflow, "since": report.since},
+        "coverage": {
+            "complete_scans": coverage.complete_scans,
+            "scan_time_start": coverage.scan_time_start,
+            "scan_time_end": coverage.scan_time_end,
+            "occurrence_time_start": coverage.occurrence_time_start,
+            "occurrence_time_end": coverage.occurrence_time_end,
+        },
+        "patterns": [
+            {
+                "fingerprint": pattern.fingerprint,
+                "error_type": pattern.error_type,
+                "normalized_message": pattern.normalized_message,
+                "occurrence_count": pattern.occurrence_count,
+                "run_count": pattern.run_count,
+                "first_seen": pattern.first_seen,
+                "last_seen": pattern.last_seen,
+                "latest_run_id": pattern.latest_run_id,
+            }
+            for pattern in report.patterns
+        ],
+        "message": report.message,
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+
+def _compare_error_to_dict(error: CompareError) -> dict[str, object]:
+    return {
+        "fingerprint": error.fingerprint,
+        "error_type": error.error_type,
+        "message": error.message,
+        "normalized_message": error.normalized_message,
+        "file_location": error.file_location,
+        "confidence": error.confidence,
+        "occurrence_count": error.occurrence_count,
+        "step_name": error.step_name,
+    }
+
+
+def render_comparison_json(comparison: RunComparison) -> str:
+    """Stable JSON for ``gh compare`` with all three comparison groups."""
+    payload = {
+        "schema_version": "1.0",
+        "run_a": {
+            "id": comparison.run_a.id,
+            "attempt": comparison.run_a.attempt,
+            "workflow_name": comparison.run_a.workflow_name,
+            "url": comparison.run_a.url,
+        },
+        "run_b": {
+            "id": comparison.run_b.id,
+            "attempt": comparison.run_b.attempt,
+            "workflow_name": comparison.run_b.workflow_name,
+            "url": comparison.run_b.url,
+        },
+        "new": [_compare_error_to_dict(error) for error in comparison.new],
+        "persisting": [
+            {
+                "match_type": entry.match_type,
+                "similarity": entry.similarity,
+                "a": _compare_error_to_dict(entry.a),
+                "b": _compare_error_to_dict(entry.b),
+            }
+            for entry in comparison.persisting
+        ],
+        "resolved": [_compare_error_to_dict(error) for error in comparison.resolved],
+        "warnings": [_warning_to_dict(warning) for warning in comparison.warnings],
+    }
+    return json.dumps(payload, indent=2, ensure_ascii=False)
+
+

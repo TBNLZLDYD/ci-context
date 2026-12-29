@@ -76,3 +76,13 @@ class AttemptNotFoundError(CIContextError):
         self.repo = repo
         self.message = f"Run {run_id} in {repo} has no attempt {attempt}"
         super().__init__(self.message)
+
+
+class PRNotFoundError(CIContextError):
+    """Pull request number not found in repository."""
+
+    def __init__(self, pr_number: int, repo: str) -> None:
+        self.pr_number = pr_number
+        self.repo = repo
+        self.message = f"Pull request #{pr_number} not found in {repo}"
+        super().__init__(self.message)

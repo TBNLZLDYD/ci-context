@@ -28,6 +28,7 @@ import contextlib
 import json
 import logging
 import os
+import re
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass
@@ -35,7 +36,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ci_context.analysis.matcher import HistoricalOccurrence
-from ci_context.models import WorkflowRunInfo
+from ci_context.models import (
+    PatternAggregate,
+    PatternCoverage,
+    PatternReport,
+    WorkflowRunInfo,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,13 +56,190 @@ CACHE_TTL_DAYS = 7
 #: Bump when the cache schema stops being backward compatible.  The cache is
 #: disposable performance data, so an old version is dropped and rebuilt
 #: instead of carrying a multi-step migration forever.
-CACHE_SCHEMA_VERSION = 2
+CACHE_SCHEMA_VERSION = 3
 
 #: SQLite's ``datetime('now')`` produces a space-separated "YYYY-MM-DD HH:MM:SS"
 #: timestamp.  We use it as the canonical created_at format because it sorts
 #: lexicographically and round-trips through ``datetime('now', '-N days')``
 #: arithmetic without any conversion glue.
 _SQLITE_NOW = "datetime('now')"
+
+_SINCE_RE = re.compile(r"^(\d+)d$")
+_MAX_SINCE_DAYS = 3650
+
+
+def parse_since_days(value: str) -> int:
+    """Parse a ``--since`` duration such as ``7d`` into a positive day count."""
+    match = _SINCE_RE.fullmatch(value.strip())
+    if match is None:
+        raise ValueError(f"Invalid --since duration {value!r}; expected a form like 7d or 14d")
+    days = int(match.group(1))
+    if days < 1 or days > _MAX_SINCE_DAYS:
+        raise ValueError(
+            f"--since must be between 1 and {_MAX_SINCE_DAYS} days, got {value!r}"
+        )
+    return days
+
+
+def _scan_timestamp_to_iso_z(value: str | None) -> str | None:
+    """Normalize SQLite's space-separated UTC timestamp for stable JSON."""
+    if value is None:
+        return None
+    return value.replace(" ", "T") + "Z"
+
+
+def aggregate_patterns(
+    repo: str,
+    *,
+    workflow_file: str | None = None,
+    since: str | None = None,
+) -> PatternReport:
+    """Aggregate fresh complete scans into the cache-only ``gh patterns`` view.
+
+    Occurrence counts are one per ``(run, attempt, fingerprint)`` row, which
+    the schema's UNIQUE constraint already guarantees. The query never touches
+    the network; callers that want fresh data must populate the cache first.
+    """
+    since_days = parse_since_days(since) if since is not None else None
+    scan_cutoff = f"-{CACHE_TTL_DAYS} days"
+    scan_clauses = [
+        "s.repo = :repo",
+        "s.status = 'complete'",
+        "s.scanned_at >= datetime('now', :scan_cutoff)",
+    ]
+    params: dict[str, object] = {"repo": repo, "scan_cutoff": scan_cutoff}
+    if workflow_file:
+        scan_clauses.append("s.workflow_file = :workflow")
+        params["workflow"] = workflow_file
+
+    join_filter = " AND ".join(scan_clauses)
+    occurrence_clauses = [join_filter]
+    if since_days is not None:
+        occurrence_clauses.append("datetime(o.timestamp) >= datetime('now', :since_cutoff)")
+        params["since_cutoff"] = f"-{since_days} days"
+    occurrence_filter = " AND ".join(occurrence_clauses)
+
+    with get_connection() as conn:
+        scan_row = conn.execute(
+            f"""
+            SELECT COUNT(*), MIN(s.scanned_at), MAX(s.scanned_at)
+            FROM history_scans s
+            WHERE {join_filter}
+            """,
+            params,
+        ).fetchone()
+        occurrence_row = conn.execute(
+            f"""
+            SELECT MIN(o.timestamp), MAX(o.timestamp)
+            FROM fingerprint_occurrences o
+            JOIN history_scans s
+              ON s.repo = o.repo AND s.run_id = o.run_id AND s.attempt = o.attempt
+            WHERE {occurrence_filter}
+            """,
+            params,
+        ).fetchone()
+        rows = conn.execute(
+            f"""
+            SELECT
+                o.fingerprint,
+                COALESCE(f.error_type, ''),
+                COALESCE(f.normalized_message, ''),
+                COUNT(*) AS occurrence_count,
+                COUNT(DISTINCT o.run_id) AS run_count,
+                MIN(o.timestamp) AS first_seen,
+                MAX(o.timestamp) AS last_seen,
+                (
+                    SELECT o2.run_id
+                    FROM fingerprint_occurrences o2
+                    JOIN history_scans s
+                      ON s.repo = o2.repo
+                     AND s.run_id = o2.run_id
+                     AND s.attempt = o2.attempt
+                    WHERE o2.fingerprint = o.fingerprint
+                      AND o2.repo = o.repo
+                      AND {join_filter}
+                      {"AND datetime(o2.timestamp) >= datetime('now', :since_cutoff)"
+                       if since_days is not None else ""}
+                    ORDER BY o2.timestamp DESC, o2.run_id DESC
+                    LIMIT 1
+                ) AS latest_run_id
+            FROM fingerprint_occurrences o
+            JOIN history_scans s
+              ON s.repo = o.repo AND s.run_id = o.run_id AND s.attempt = o.attempt
+            LEFT JOIN fingerprints f ON f.fingerprint = o.fingerprint
+            WHERE {occurrence_filter}
+            GROUP BY o.fingerprint
+            ORDER BY occurrence_count DESC, last_seen DESC, o.fingerprint ASC
+            """,
+            params,
+        ).fetchall()
+
+    complete_scans = int(scan_row[0]) if scan_row is not None else 0
+    coverage = PatternCoverage(
+        complete_scans=complete_scans,
+        scan_time_start=_scan_timestamp_to_iso_z(scan_row[1] if scan_row else None),
+        scan_time_end=_scan_timestamp_to_iso_z(scan_row[2] if scan_row else None),
+        occurrence_time_start=occurrence_row[0] if occurrence_row else None,
+        occurrence_time_end=occurrence_row[1] if occurrence_row else None,
+    )
+    patterns = [
+        PatternAggregate(
+            fingerprint=str(fingerprint),
+            error_type=str(error_type),
+            normalized_message=str(normalized_message),
+            occurrence_count=int(occurrence_count),
+            run_count=int(run_count),
+            first_seen=str(first_seen),
+            last_seen=str(last_seen),
+            latest_run_id=int(latest_run_id) if latest_run_id is not None else 0,
+        )
+        for (
+            fingerprint,
+            error_type,
+            normalized_message,
+            occurrence_count,
+            run_count,
+            first_seen,
+            last_seen,
+            latest_run_id,
+        ) in rows
+    ]
+    message = _empty_pattern_message(
+        repo, coverage, workflow_file, since, bool(patterns)
+    )
+    return PatternReport(
+        repo=repo,
+        workflow=workflow_file,
+        since=since,
+        coverage=coverage,
+        patterns=patterns,
+        message=message,
+    )
+
+
+def _empty_pattern_message(
+    repo: str,
+    coverage: PatternCoverage,
+    workflow_file: str | None,
+    since: str | None,
+    has_patterns: bool,
+) -> str:
+    if has_patterns:
+        return ""
+    scope = f" for workflow {workflow_file}" if workflow_file else ""
+    window = f" within the last {since}" if since else ""
+    if coverage.complete_scans == 0:
+        return (
+            f"No complete cached scans found for {repo}{scope}{window}. "
+            "Run 'ci-context gh run <run-id>' or 'ci-context gh patterns --scan' "
+            "to populate the cache first."
+        )
+    return (
+        f"{coverage.complete_scans} complete cached scan(s) exist{scope}{window}, "
+        "but no extracted errors match this scope. This is not proof that no "
+        "failures occurred; run 'ci-context gh patterns --scan' or "
+        "'ci-context gh run <run-id>' to refresh the data."
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -182,9 +365,10 @@ def init_db(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS run_metadata (
             run_id      INTEGER NOT NULL,
             repo        TEXT NOT NULL,
+            attempt     INTEGER NOT NULL DEFAULT 1,
             data_json   TEXT NOT NULL,
             created_at  TEXT NOT NULL DEFAULT ({_SQLITE_NOW}),
-            PRIMARY KEY (run_id, repo)
+            PRIMARY KEY (run_id, repo, attempt)
         );
         """
     )
@@ -534,42 +718,68 @@ def _deserialize_run(data_json: str) -> WorkflowRunInfo:
     return WorkflowRunInfo(**payload)
 
 
-def store_run_metadata(run_id: int, repo: str, run: WorkflowRunInfo) -> None:
-    """Cache a ``WorkflowRunInfo`` keyed by ``(run_id, repo)``.
+def store_run_metadata(
+    run_id: int,
+    repo: str,
+    run: WorkflowRunInfo,
+    *,
+    attempt: int | None = None,
+) -> None:
+    """Cache a ``WorkflowRunInfo`` keyed by ``(run_id, repo, attempt)``.
 
     UPSERT semantics: re-caching the same run refreshes both the payload
     and the TTL anchor.  Note that the stored object is a *snapshot* — if
     the run later changes state on GitHub, the cache will not know until
     the caller overwrites it.
     """
+    key_attempt = run.attempt if attempt is None else attempt
     with get_connection() as conn, conn:
         conn.execute(
             """
-            INSERT INTO run_metadata (run_id, repo, data_json)
-            VALUES (?, ?, ?)
-            ON CONFLICT(run_id, repo) DO UPDATE SET
+            INSERT INTO run_metadata (run_id, repo, attempt, data_json)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(run_id, repo, attempt) DO UPDATE SET
                 data_json = excluded.data_json,
                 created_at = excluded.created_at
             """,
-            (run_id, repo, _serialize_run(run)),
+            (run_id, repo, key_attempt, _serialize_run(run)),
         )
 
 
-def get_run_metadata(run_id: int, repo: str) -> WorkflowRunInfo | None:
+def get_run_metadata(
+    run_id: int,
+    repo: str,
+    *,
+    attempt: int | None = None,
+) -> WorkflowRunInfo | None:
     """Return a cached ``WorkflowRunInfo`` or ``None`` if missing / expired.
 
+    With ``attempt=None`` the highest cached attempt is returned, matching
+    the "latest attempt" read path without mixing attempts with each other.
     ``None`` is intentionally indistinguishable from "expired" so callers
     cannot accidentally surface stale data by treating a miss as success.
     """
     with get_connection() as conn:
-        row = conn.execute(
-            """
-            SELECT data_json FROM run_metadata
-            WHERE run_id = ? AND repo = ?
-              AND created_at >= datetime('now', ?)
-            """,
-            (run_id, repo, f"-{CACHE_TTL_DAYS} days"),
-        ).fetchone()
+        if attempt is None:
+            row = conn.execute(
+                """
+                SELECT data_json FROM run_metadata
+                WHERE run_id = ? AND repo = ?
+                  AND created_at >= datetime('now', ?)
+                ORDER BY attempt DESC
+                LIMIT 1
+                """,
+                (run_id, repo, f"-{CACHE_TTL_DAYS} days"),
+            ).fetchone()
+        else:
+            row = conn.execute(
+                """
+                SELECT data_json FROM run_metadata
+                WHERE run_id = ? AND repo = ? AND attempt = ?
+                  AND created_at >= datetime('now', ?)
+                """,
+                (run_id, repo, attempt, f"-{CACHE_TTL_DAYS} days"),
+            ).fetchone()
     if row is None:
         return None
     return _deserialize_run(row[0])

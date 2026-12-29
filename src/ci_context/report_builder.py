@@ -9,6 +9,7 @@ module plus the renderers.
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from datetime import UTC, datetime
 
 import httpx
@@ -24,7 +25,7 @@ from ci_context.analysis.matcher import (
 from ci_context.analysis.normalizer import normalize_to_text
 from ci_context.cache import db as cache_db
 from ci_context.github.client import GitHubClient
-from ci_context.github.commits import get_commit_message
+from ci_context.github.commits import get_commit_context, get_commit_message
 from ci_context.github.jobs import (
     FAILURE_CONCLUSIONS,
     RATE_ELIGIBLE_CONCLUSIONS,
@@ -32,10 +33,12 @@ from ci_context.github.jobs import (
     fetch_job_log_result,
     get_failed_jobs,
 )
+from ci_context.github.prs import find_pr_number, get_pr_context
 from ci_context.github.runs import list_workflow_runs
 from ci_context.models import (
     ErrorExtractionResult,
     ExtractedError,
+    FailureReport,
     HistoryReport,
     JobLogCoverage,
     ReportWarning,
@@ -47,6 +50,78 @@ logger = logging.getLogger(__name__)
 # Confidence ranking for cross-job merge: high > medium > low. Unknown values
 # sort last so a future confidence level never silently jumps to the top.
 _CONFIDENCE_RANK = {"high": 0, "medium": 1, "low": 2}
+
+# pull_request_target runs are triggered on the target branch but GitHub still
+# associates the run id with its PR, so both events are eligible for PR context.
+_PR_EVENTS = frozenset({"pull_request", "pull_request_target"})
+
+
+def assemble_failure_report(
+    client: GitHubClient,
+    repo_str: str,
+    run_info: WorkflowRunInfo,
+    *,
+    requested_attempt: int | None = None,
+    no_pr: bool = False,
+    no_history: bool = False,
+    max_history: int = 30,
+) -> FailureReport:
+    """Assemble the complete report for one already-selected run.
+
+    ``requested_attempt`` is kept separate from ``run_info.attempt`` because
+    the default (latest) path must keep using PyGithub's latest-attempt jobs,
+    while an explicit attempt uses the attempt-specific endpoints. All three
+    entry commands (run / last / pr) share this one pipeline.
+    """
+    report_warnings: list[ReportWarning] = []
+    failed_jobs = get_failed_jobs(
+        client, repo_str, run_info.id, attempt=requested_attempt
+    )
+    extraction = extract_errors_from_jobs(client, repo_str, failed_jobs)
+    errors = extraction.errors
+    report_warnings.extend(extraction.warnings)
+    if run_info.conclusion == "startup_failure" and not failed_jobs:
+        report_warnings.append(
+            ReportWarning(
+                source="workflow",
+                message=(
+                    "The workflow failed to start (startup_failure), so GitHub "
+                    "produced no job logs. Check the workflow file and the "
+                    "run's startup annotations."
+                ),
+            )
+        )
+
+    commit = get_commit_context(
+        client, repo_str, run_info.head_sha, warnings=report_warnings
+    )
+
+    pr = None
+    if not no_pr and run_info.event in _PR_EVENTS:
+        pr_number = find_pr_number(client, repo_str, run_info.id, warnings=report_warnings)
+        if pr_number is not None:
+            pr = get_pr_context(client, repo_str, pr_number, warnings=report_warnings)
+
+    history = None
+    if not no_history:
+        history = build_history(
+            client,
+            repo_str,
+            run_info,
+            errors,
+            max_history,
+            warnings=report_warnings,
+        )
+
+    return FailureReport(
+        run=run_info,
+        errors=errors,
+        commit=commit,
+        pr=pr,
+        history=history,
+        warnings=report_warnings,
+        log_coverage=extraction.coverage,
+    )
 
 
 def iso_utc(dt: datetime) -> str:
@@ -247,40 +322,10 @@ def build_history(
                 # fetched once and shared by all of that run's error
                 # occurrences — one request per failed run, not per error.
                 try:
-                    commit_message = get_commit_message(
-                        client, repo_str, run.head_sha, warnings=notices
+                    run_fp_to_error, _failed_job_ids, commit_message = _scan_run_and_cache(
+                        client, repo_str, run, workflow_file or "", notices
                     )
-                    # Collect fingerprints per run first: the same error in two
-                    # jobs of one run must count as ONE occurrence, otherwise
-                    # occurrence_count inflates and related_runs duplicates run
-                    # ids.  We keep the (fp -> error) mapping so the cache
-                    # writeback below has the error_type / normalized_message
-                    # fields the schema needs.
-                    run_fp_to_error: dict[str, ExtractedError] = {}
-                    failed_job_ids: list[int] = []
-                    log_failure_reasons: list[str] = []
-                    for job in get_failed_jobs(client, repo_str, run.id):
-                        log_result = fetch_job_log_result(client, repo_str, job.id)
-                        if log_result.text is None:
-                            failed_job_ids.append(job.id)
-                            log_failure_reasons.append(log_result.error or "unknown error")
-                            continue
-                        for error in extract_errors(normalize_to_text(log_result.text)):
-                            run_fp_to_error[compute_fingerprint(error)] = error
-                    if failed_job_ids:
-                        notices.append(
-                            ReportWarning(
-                                source="history",
-                                message=(
-                                    f"History run {run.id}: {len(failed_job_ids)} job "
-                                    f"log(s) could not be read; this run was not cached "
-                                    f"and will be retried ({log_failure_reasons[0]})."
-                                ),
-                            )
-                        )
                     run_timestamp = iso_utc(run.created_at)
-                    # In-memory occurrence list mirrors what the writeback below
-                    # persists: one occurrence per (run, fp), not per job.
                     for fp, error in run_fp_to_error.items():
                         occ = HistoricalOccurrence(
                             run_id=run.id,
@@ -337,39 +382,6 @@ def build_history(
                     )
                     continue
 
-                # Write back so the next invocation can short-circuit.  A run
-                # with a missing job log is recorded as partial and will be
-                # retried; it must never become a cache hit.  Scan row and
-                # occurrences are written in one transaction.  A write failure
-                # must not abort the report — log and move on.
-                try:
-                    cache_db.store_fingerprints(
-                        run.id,
-                        repo_str,
-                        commit_message,
-                        run_timestamp,
-                        {
-                            fp: (error.error_type, normalize_error_message(error))
-                            for fp, error in run_fp_to_error.items()
-                        },
-                        attempt=run.attempt,
-                        workflow_file=workflow_file or "",
-                        complete=not failed_job_ids,
-                        failed_job_ids=tuple(failed_job_ids),
-                    )
-                except Exception as store_exc:
-                    logger.warning(
-                        "Cache write failed for run %d: %s", run.id, store_exc
-                    )
-                    notices.append(
-                        ReportWarning(
-                            source="history",
-                            message=(
-                                f"History cache write failed for run {run.id}: {store_exc}"
-                            ),
-                        )
-                    )
-
         # matcher reads occs[0]/occs[-1] as first/last seen, so each list must
         # be ordered oldest-first even though we scanned runs newest-first.
         for occs in fps.values():
@@ -395,3 +407,216 @@ def build_history(
             )
         )
         return None
+
+
+def _scan_run_and_cache(
+    client: GitHubClient,
+    repo_str: str,
+    run: WorkflowRunInfo,
+    workflow_file: str,
+    notices: list[ReportWarning],
+) -> tuple[dict[str, ExtractedError], list[int], str]:
+    """Scan one failed run and persist its complete/partial result."""
+    commit_message = get_commit_message(
+        client, repo_str, run.head_sha, warnings=notices
+    )
+    # Collect fingerprints per run first: the same error in two jobs of one
+    # run must count as ONE occurrence, otherwise occurrence_count inflates
+    # and related_runs duplicates run ids.
+    run_fp_to_error: dict[str, ExtractedError] = {}
+    failed_job_ids: list[int] = []
+    log_failure_reasons: list[str] = []
+    for job in get_failed_jobs(client, repo_str, run.id):
+        log_result = fetch_job_log_result(client, repo_str, job.id)
+        if log_result.text is None:
+            failed_job_ids.append(job.id)
+            log_failure_reasons.append(log_result.error or "unknown error")
+            continue
+        for error in extract_errors(normalize_to_text(log_result.text)):
+            run_fp_to_error[compute_fingerprint(error)] = error
+    if failed_job_ids:
+        notices.append(
+            ReportWarning(
+                source="history",
+                message=(
+                    f"History run {run.id}: {len(failed_job_ids)} job "
+                    f"log(s) could not be read; this run was not cached "
+                    f"and will be retried ({log_failure_reasons[0]})."
+                ),
+            )
+        )
+    run_timestamp = iso_utc(run.created_at)
+    try:
+        cache_db.store_fingerprints(
+            run.id,
+            repo_str,
+            commit_message,
+            run_timestamp,
+            {
+                fp: (error.error_type, normalize_error_message(error))
+                for fp, error in run_fp_to_error.items()
+            },
+            attempt=run.attempt,
+            workflow_file=workflow_file,
+            complete=not failed_job_ids,
+            failed_job_ids=tuple(failed_job_ids),
+        )
+    except Exception as store_exc:
+        logger.warning("Cache write failed for run %d: %s", run.id, store_exc)
+        notices.append(
+            ReportWarning(
+                source="history",
+                message=f"History cache write failed for run {run.id}: {store_exc}",
+            )
+        )
+    return run_fp_to_error, failed_job_ids, commit_message
+
+
+def scan_recent_failed_runs(
+    client: GitHubClient,
+    repo_str: str,
+    limit: int,
+    *,
+    workflow_file: str | None = None,
+    progress: Callable[[str], None] | None = None,
+) -> list[ReportWarning]:
+    """Actively scan up to ``limit`` recent failed runs into the cache.
+
+    ``limit`` is a ceiling: if the bounded recent-run window yields fewer
+    failures, only those are scanned. Fresh complete scan rows are reused;
+    partial scans stay excluded from aggregation and are retried next time.
+    Per-run failures become warnings so one bad run never discards the scans
+    that already succeeded.
+    """
+    if limit < 1:
+        raise ValueError("scan limit must be at least 1")
+    notices: list[ReportWarning] = []
+    runs = list_workflow_runs(
+        client,
+        repo_str,
+        workflow_id=workflow_file,
+        count=max(limit * 5, 30),
+    )
+    failed = [r for r in runs if r.conclusion in FAILURE_CONCLUSIONS][:limit]
+    if not failed:
+        workflow_note = f" (workflow {workflow_file})" if workflow_file else ""
+        notices.append(
+            ReportWarning(
+                source="scan",
+                message=(
+                    f"No failed runs found in the recent window for {repo_str}"
+                    f"{workflow_note}."
+                ),
+            )
+        )
+        return notices
+
+    cached_keys: set[tuple[int, int]] = set()
+    try:
+        cached_keys = cache_db.get_complete_scan_keys(repo=repo_str)
+    except Exception as cache_exc:
+        logger.warning("Cache read failed before active scan: %s", cache_exc)
+        notices.append(
+            ReportWarning(
+                source="scan",
+                message=f"Cache read failed; scans will be fetched from the API: {cache_exc}",
+            )
+        )
+
+    for index, run in enumerate(failed, start=1):
+        if (run.id, run.attempt) in cached_keys:
+            if progress is not None:
+                progress(f"[{index}/{len(failed)}] Run {run.id} attempt {run.attempt}: cached")
+            continue
+        if progress is not None:
+            progress(f"[{index}/{len(failed)}] Scanning run {run.id} attempt {run.attempt}...")
+        run_workflow = workflow_file or (_workflow_file_from_path(run.workflow_path) or "")
+        try:
+            _errors, failed_job_ids, _commit = _scan_run_and_cache(
+                client, repo_str, run, run_workflow, notices
+            )
+        except (GithubException, httpx.HTTPStatusError) as api_exc:
+            status = getattr(api_exc, "status", None)
+            if status is None and isinstance(api_exc, httpx.HTTPStatusError):
+                status = api_exc.response.status_code
+            notices.append(
+                ReportWarning(
+                    source="scan",
+                    message=f"Scan failed for run {run.id}: {api_exc}",
+                )
+            )
+            if status in (403, 429):
+                notices.append(
+                    ReportWarning(
+                        source="scan",
+                        message=(
+                            "Stopped active scanning after a rate-limit/permission "
+                            "response; already scanned runs remain cached."
+                        ),
+                    )
+                )
+                break
+            continue
+        except (httpx.TransportError, requests.exceptions.RequestException) as net_exc:
+            notices.append(
+                ReportWarning(
+                    source="scan",
+                    message=f"Scan failed for run {run.id}: {net_exc}",
+                )
+            )
+            continue
+        if progress is not None:
+            state = "scanned (partial; will retry)" if failed_job_ids else "scanned"
+            progress(f"[{index}/{len(failed)}] Run {run.id}: {state}")
+    return notices
+
+
+def cache_extraction_result(
+    client: GitHubClient,
+    repo_str: str,
+    run_info: WorkflowRunInfo,
+    extraction: ErrorExtractionResult,
+    *,
+    warnings: list[ReportWarning] | None = None,
+) -> None:
+    """Persist an already-extracted run result for later cache-only views.
+
+    Used by ``gh compare``, which fetches errors directly for both attempts.
+    Partial job-log coverage is stored as ``partial`` and therefore cannot
+    become a cache hit or enter ``gh patterns`` aggregation.
+    """
+    notices = warnings if warnings is not None else []
+    workflow_file = _workflow_file_from_path(run_info.workflow_path) or ""
+    complete = (
+        not extraction.coverage.failed_job_ids
+        and extraction.coverage.fetched_jobs == extraction.coverage.total_jobs
+    )
+    try:
+        commit_message = get_commit_message(
+            client, repo_str, run_info.head_sha, warnings=notices
+        )
+        cache_db.store_fingerprints(
+            run_info.id,
+            repo_str,
+            commit_message,
+            iso_utc(run_info.created_at),
+            {
+                compute_fingerprint(error): (
+                    error.error_type,
+                    normalize_error_message(error),
+                )
+                for error in extraction.errors
+            },
+            attempt=run_info.attempt,
+            workflow_file=workflow_file,
+            complete=complete,
+            failed_job_ids=tuple(extraction.coverage.failed_job_ids),
+        )
+    except Exception as exc:
+        logger.warning("Could not cache comparison scan for run %d: %s", run_info.id, exc)
+        notices.append(
+            ReportWarning(
+                source="cache",
+                message=f"Could not cache comparison scan for run {run_info.id}: {exc}",
+            )
+        )

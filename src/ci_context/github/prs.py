@@ -14,10 +14,12 @@ import logging
 from itertools import islice
 
 import httpx
+from github import GithubException
 from github.PullRequest import PullRequest as PyGithubPullRequest
 from github.PullRequestReview import PullRequestReview as PyGithubPullRequestReview
 
 from ci_context.github.client import GitHubClient
+from ci_context.github.exceptions import PRNotFoundError
 from ci_context.models import PRInfo, ReportWarning, ReviewComment
 
 logger = logging.getLogger(__name__)
@@ -35,6 +37,24 @@ MAX_PR_BODY_CHARS = 500
 # review_state. COMMENTED is just noise, while PENDING and DISMISSED carry no
 # current verdict (a dismissed approval is no longer an approval).
 _DECISION_REVIEW_STATES = {"APPROVED", "CHANGES_REQUESTED"}
+
+def get_pr_head_sha(
+    client: GitHubClient,
+    owner_repo: str,
+    pr_number: int,
+) -> str:
+    """Return the PR's current head SHA; never falls back to an older commit."""
+    repo = client.get_repo(owner_repo)
+    try:
+        pr = repo.get_pull(pr_number)
+    except GithubException as exc:
+        if exc.status == 404:
+            raise PRNotFoundError(pr_number, owner_repo) from exc
+        raise
+    sha = pr.head.sha
+    if not isinstance(sha, str) or not sha:
+        raise ValueError(f"Pull request #{pr_number} has no head SHA")
+    return sha
 
 
 def find_pr_number(

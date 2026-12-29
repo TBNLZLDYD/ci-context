@@ -157,17 +157,109 @@ class FailureReport:
     log_coverage: JobLogCoverage | None = None
 
 
+@dataclass
+class PatternAggregate:
+    """One recurring fingerprint aggregated from complete cached scans."""
+
+    fingerprint: str
+    error_type: str
+    normalized_message: str
+    occurrence_count: int
+    run_count: int
+    first_seen: str
+    last_seen: str
+    latest_run_id: int
+
+
+@dataclass
+class PatternCoverage:
+    """What the cache actually contained when a trend report was built."""
+
+    complete_scans: int = 0
+    scan_time_start: str | None = None
+    scan_time_end: str | None = None
+    occurrence_time_start: str | None = None
+    occurrence_time_end: str | None = None
+
+
+@dataclass
+class PatternReport:
+    """Cache-only repeated-error view for ``gh patterns``."""
+
+    repo: str
+    workflow: str | None
+    since: str | None
+    coverage: PatternCoverage
+    patterns: list[PatternAggregate] = field(default_factory=list)
+    message: str = ""
+
+
+@dataclass
+class CompareError:
+    """One extracted error as shown by a run-to-run comparison."""
+
+    fingerprint: str
+    error_type: str
+    message: str
+    normalized_message: str
+    file_location: str | None = None
+    confidence: str = "medium"
+    occurrence_count: int = 1
+    step_name: str = ""
+
+
+@dataclass
+class PersistingError:
+    """An error present in both compared runs (exact or similar)."""
+
+    match_type: str  # "exact" | "similar"
+    similarity: float
+    a: CompareError
+    b: CompareError
+
+
+@dataclass
+class ComparedRun:
+    """Identity of one side of a comparison."""
+
+    id: int
+    attempt: int
+    workflow_name: str
+    url: str
+
+
+@dataclass
+class RunComparison:
+    """New, persisting and resolved errors between two run attempts."""
+
+    run_a: ComparedRun
+    run_b: ComparedRun
+    new: list[CompareError] = field(default_factory=list)
+    persisting: list[PersistingError] = field(default_factory=list)
+    resolved: list[CompareError] = field(default_factory=list)
+    warnings: list[ReportWarning] = field(default_factory=list)
+
+
+
+
 __all__ = [
     "ChangedFile",
     "CommitInfo",
+    "CompareError",
+    "ComparedRun",
     "ErrorExtractionResult",
     "ExtractedError",
     "FailureReport",
     "HistoryReport",
     "JobLogCoverage",
     "PRInfo",
+    "PatternAggregate",
+    "PatternCoverage",
     "PatternMatch",
+    "PatternReport",
+    "PersistingError",
     "ReportWarning",
     "ReviewComment",
+    "RunComparison",
     "WorkflowRunInfo",
 ]

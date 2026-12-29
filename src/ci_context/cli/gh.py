@@ -4,21 +4,24 @@ from __future__ import annotations
 
 import io
 import json
+from typing import NoReturn
 
 import typer
 from rich.console import Console
 from rich.table import Table
 from rich.text import Text
 
+from ci_context.analysis.comparison import build_run_comparison
 from ci_context.analysis.extractor import _MAX_RAW_LINES
 from ci_context.analysis.matcher import compute_trend
+from ci_context.cache.db import aggregate_patterns, parse_since_days
 from ci_context.cli.repo_utils import resolve_repo
 from ci_context.github.auth import resolve_token
 from ci_context.github.client import GitHubClient
-from ci_context.github.commits import get_commit_context
 from ci_context.github.exceptions import (
     AttemptNotFoundError,
     AuthError,
+    PRNotFoundError,
     RateLimitError,
     RunNotFoundError,
 )
@@ -27,20 +30,24 @@ from ci_context.github.jobs import (
     RATE_ELIGIBLE_CONCLUSIONS,
     get_failed_jobs,
 )
-from ci_context.github.prs import find_pr_number, get_pr_context
+from ci_context.github.prs import get_pr_head_sha
 from ci_context.github.runs import get_run, list_workflow_runs
-from ci_context.models import FailureReport, ReportWarning
-from ci_context.output.json_renderer import render_json
+from ci_context.models import FailureReport, ReportWarning, WorkflowRunInfo
+from ci_context.output.insight_renderer import render_comparison, render_patterns
+from ci_context.output.json_renderer import (
+    render_comparison_json,
+    render_json,
+    render_patterns_json,
+)
 from ci_context.output.rich_renderer import render_report
 from ci_context.report_builder import (
-    build_history as _build_history,
+    assemble_failure_report,
+    cache_extraction_result,
+    extract_errors_from_jobs,
+    scan_recent_failed_runs,
 )
-from ci_context.report_builder import (
-    extract_errors_from_jobs as _extract_errors_from_jobs,
-)
-from ci_context.report_builder import (
-    iso_utc as _iso_utc,
-)
+from ci_context.report_builder import iso_utc as _iso_utc
+from ci_context.selection import select_latest_failed_run
 
 gh_app = typer.Typer(
     name="gh",
@@ -52,10 +59,91 @@ gh_app = typer.Typer(
 # the renderer output — that keeps `ci-context gh run ... | jq .` piping clean.
 console = Console(stderr=True)
 
-# Events whose runs carry an associated PR. pull_request_target runs are
-# triggered on the target branch but GitHub still associates the PR with the
-# run id, so find_pr_number works for both event types.
-_PR_EVENTS = frozenset({"pull_request", "pull_request_target"})
+_MAX_RUN_LOOKBACK = 100
+_MAX_SCAN_RUNS = 100
+
+
+def _resolve_token_or_exit(token: str | None) -> str:
+    try:
+        return resolve_token(token)
+    except AuthError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
+
+def _resolve_repo_or_exit(repo: str | None) -> str:
+    try:
+        return resolve_repo(repo)
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
+
+def _resolve_auth_and_repo(token: str | None, repo: str | None) -> tuple[str, str]:
+    resolved_token = _resolve_token_or_exit(token)
+    console.print("[dim]Authenticated as ci-context user[/dim]")
+    return resolved_token, _resolve_repo_or_exit(repo)
+
+
+def _check_rate_limit(client: GitHubClient) -> None:
+    try:
+        client.check_rate_limit(min_remaining=10)
+    except RateLimitError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+
+
+def _apply_config_patterns() -> None:
+    """Pattern config wiring arrives with the 0.4.0 commit."""
+    return None
+
+
+def _print_report_warnings(report: FailureReport) -> None:
+    for warning in report.warnings:
+        console.print(Text(f"Warning [{warning.source}]: {warning.message}", style="yellow"))
+
+
+def _emit_report(
+    report: FailureReport,
+    *,
+    json_output: bool,
+    no_color: bool,
+    error_lines: int,
+) -> None:
+    if json_output:
+        typer.echo(render_json(report))
+    else:
+        typer.echo(render_report(report, no_color=no_color, error_lines=error_lines))
+
+
+def _emit_no_failed_run(json_output: bool, message: str) -> NoReturn:
+    console.print(Text(message, style="yellow"))
+    if json_output:
+        typer.echo(
+            json.dumps(
+                {"status": "no_failed_run", "message": message},
+                indent=2,
+                ensure_ascii=False,
+            )
+        )
+    raise typer.Exit(0)
+
+
+def _warn_about_candidates(selected: WorkflowRunInfo, candidates: list[WorkflowRunInfo]) -> None:
+    console.print(
+        Text(
+            f"Multiple failed runs found; analyzing the latest run {selected.id} "
+            f"({selected.workflow_name}).",
+            style="yellow",
+        )
+    )
+    for run in candidates:
+        console.print(
+            Text(
+                f"  Other candidate: run {run.id} — {run.workflow_name} — {run.url}",
+                style="yellow",
+            )
+        )
 
 
 @gh_app.command("run")
@@ -86,39 +174,12 @@ def run_command(
         console.print("[red]Error:[/red] --attempt must be at least 1.")
         raise typer.Exit(1)
 
-    # 1. Resolve authentication
-    try:
-        resolved_token = resolve_token(token)
-    except AuthError as e:
-        console.print(f"[red]Error:[/red] {e}")
-        raise typer.Exit(1) from e
-
-    console.print("[dim]Authenticated as ci-context user[/dim]")
-
-    # 2. Resolve repository
-    try:
-        repo_str = resolve_repo(repo)
-    except ValueError as e:
-        console.print(f"[red]Error:[/red] {e}")
-        raise typer.Exit(1) from e
-
-    # 3. Create client and fetch data
+    resolved_token, repo_str = _resolve_auth_and_repo(token, repo)
     try:
         with GitHubClient(resolved_token, repo_str) as client:
-            # Check rate limit
-            try:
-                client.check_rate_limit(min_remaining=10)
-            except RateLimitError as e:
-                console.print(f"[red]Error:[/red] {e}")
-                raise typer.Exit(1) from e
-
-            # Fetch metadata for the exact attempt the user asked for. The
-            # attempt-specific endpoint is the source of truth for the
-            # conclusion check below; there is no latest-attempt fallback.
+            _check_rate_limit(client)
             run_info = get_run(client, repo_str, run_id, attempt=attempt)
 
-            # Distinguish in-progress / non-failure / failure so that
-            # conclusion=None (still running) is not misreported as success.
             if not force:
                 if run_info.conclusion is None:
                     console.print(
@@ -126,9 +187,6 @@ def run_command(
                         "Wait for it to finish or use --force to analyze anyway."
                     )
                     raise typer.Exit(0)
-                # jobs.FAILURE_CONCLUSIONS is the single source of truth for
-                # "is a failure": a run can also conclude as "timed_out".
-                # "cancelled" (human-initiated) is intentionally excluded.
                 if run_info.conclusion not in FAILURE_CONCLUSIONS:
                     conclusion_display = run_info.conclusion or "unknown"
                     console.print(
@@ -138,85 +196,331 @@ def run_command(
                     )
                     raise typer.Exit(0)
 
-            # 4. Assemble the full FailureReport from all context sources.
-            # Each optional context source can be switched off explicitly; the
-            # flags exist so slow/expensive fetches can be skipped on demand.
-            report_warnings: list[ReportWarning] = []
-            failed_jobs = get_failed_jobs(client, repo_str, run_id, attempt=attempt)
-            extraction = _extract_errors_from_jobs(client, repo_str, failed_jobs)
-            errors = extraction.errors
-            report_warnings.extend(extraction.warnings)
-            if run_info.conclusion == "startup_failure" and not failed_jobs:
-                report_warnings.append(
-                    ReportWarning(
-                        source="workflow",
-                        message=(
-                            "The workflow failed to start (startup_failure), so GitHub "
-                            "produced no job logs. Check the workflow file and the "
-                            "run's startup annotations."
-                        ),
-                    )
-                )
-            commit = get_commit_context(
-                client, repo_str, run_info.head_sha, warnings=report_warnings
+            _apply_config_patterns()
+            report = assemble_failure_report(
+                client,
+                repo_str,
+                run_info,
+                requested_attempt=attempt,
+                no_pr=no_pr,
+                no_history=no_history,
+                max_history=max_history,
             )
+            _print_report_warnings(report)
+            _emit_report(
+                report,
+                json_output=json_output,
+                no_color=no_color,
+                error_lines=error_lines,
+            )
+    except typer.Exit:
+        raise
+    except (RunNotFoundError, AttemptNotFoundError) as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+    except Exception as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        if verbose:
+            console.print_exception()
+        raise typer.Exit(1) from None
 
-            pr = None
-            if not no_pr and run_info.event in _PR_EVENTS:
-                warnings_before_lookup = len(report_warnings)
-                pr_number = find_pr_number(
-                    client, repo_str, run_id, warnings=report_warnings
+
+@gh_app.command("last")
+def last_command(
+    ctx: typer.Context,
+    repo: str | None = typer.Option(
+        None, "--repo", "-r", help="Repository in owner/repo format. Auto-detected from git remote."
+    ),
+    workflow: str | None = typer.Option(
+        None, "--workflow", help="Only consider runs of this workflow file (e.g. ci.yml)."
+    ),
+    force: bool = typer.Option(
+        False, "--force", help="Accepted for parity with gh run; last always selects failures."
+    ),
+    no_history: bool = typer.Option(False, "--no-history", help="Skip history pattern matching."),
+    no_pr: bool = typer.Option(False, "--no-pr", help="Skip PR context fetching."),
+    max_history: int = typer.Option(30, "--max-history", help="Number of historical runs."),
+    error_lines: int = typer.Option(
+        5, "--error-lines", help=f"Raw log lines per error (max {_MAX_RAW_LINES})."
+    ),
+    json_output: bool = typer.Option(False, "--json", "-j", help="Output as JSON."),
+    no_color: bool = typer.Option(False, "--no-color", help="Disable colored output."),
+    token: str | None = typer.Option(None, "--token", help="GitHub API token."),
+) -> None:
+    """Analyze the most recent failed run in the repository."""
+    verbose = ctx.obj.get("verbose", False)
+    resolved_token, repo_str = _resolve_auth_and_repo(token, repo)
+    try:
+        with GitHubClient(resolved_token, repo_str) as client:
+            _check_rate_limit(client)
+            _apply_config_patterns()
+            runs = list_workflow_runs(
+                client,
+                repo_str,
+                workflow_id=workflow,
+                count=_MAX_RUN_LOOKBACK,
+            )
+            selection = select_latest_failed_run(runs)
+            if selection.selected is None:
+                scope = f" for workflow {workflow}" if workflow else ""
+                _emit_no_failed_run(
+                    json_output,
+                    f"No failed workflow runs found in the last {len(runs)} run(s) "
+                    f"for {repo_str}{scope}.",
                 )
-                if pr_number is not None:
-                    pr = get_pr_context(
-                        client, repo_str, pr_number, warnings=report_warnings
-                    )
-                elif len(report_warnings) == warnings_before_lookup:
-                    console.print("[dim]No PR found for this run[/dim]")
+            assert selection.selected is not None
+            if selection.candidates:
+                _warn_about_candidates(selection.selected, selection.candidates)
+            report = assemble_failure_report(
+                client,
+                repo_str,
+                selection.selected,
+                no_pr=no_pr,
+                no_history=no_history,
+                max_history=max_history,
+            )
+            _print_report_warnings(report)
+            _emit_report(
+                report,
+                json_output=json_output,
+                no_color=no_color,
+                error_lines=error_lines,
+            )
+            _ = force
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        if verbose:
+            console.print_exception()
+        raise typer.Exit(1) from None
 
-            history = None
-            if not no_history:
-                history = _build_history(
+
+@gh_app.command("pr")
+def pr_command(
+    ctx: typer.Context,
+    pr_number: int = typer.Argument(..., help="Pull request number."),
+    repo: str | None = typer.Option(
+        None, "--repo", "-r", help="Repository in owner/repo format. Auto-detected from git remote."
+    ),
+    workflow: str | None = typer.Option(
+        None, "--workflow", help="Only consider runs of this workflow file (e.g. ci.yml)."
+    ),
+    force: bool = typer.Option(
+        False, "--force", help="Accepted for parity with gh run; pr always selects failures."
+    ),
+    no_history: bool = typer.Option(False, "--no-history", help="Skip history pattern matching."),
+    no_pr: bool = typer.Option(False, "--no-pr", help="Skip PR context fetching."),
+    max_history: int = typer.Option(30, "--max-history", help="Number of historical runs."),
+    error_lines: int = typer.Option(
+        5, "--error-lines", help=f"Raw log lines per error (max {_MAX_RAW_LINES})."
+    ),
+    json_output: bool = typer.Option(False, "--json", "-j", help="Output as JSON."),
+    no_color: bool = typer.Option(False, "--no-color", help="Disable colored output."),
+    token: str | None = typer.Option(None, "--token", help="GitHub API token."),
+) -> None:
+    """Analyze the newest failed run on the current head of a pull request."""
+    verbose = ctx.obj.get("verbose", False)
+    if pr_number < 1:
+        console.print("[red]Error:[/red] PR number must be at least 1.")
+        raise typer.Exit(1)
+    resolved_token, repo_str = _resolve_auth_and_repo(token, repo)
+    try:
+        with GitHubClient(resolved_token, repo_str) as client:
+            _check_rate_limit(client)
+            _apply_config_patterns()
+            head_sha = get_pr_head_sha(client, repo_str, pr_number)
+            runs = list_workflow_runs(
+                client,
+                repo_str,
+                workflow_id=workflow,
+                count=_MAX_RUN_LOOKBACK,
+                head_sha=head_sha,
+            )
+            selection = select_latest_failed_run(runs)
+            if selection.selected is None:
+                _emit_no_failed_run(
+                    json_output,
+                    f"No failed workflow runs for PR #{pr_number} on its current head "
+                    f"{head_sha[:12]}; not falling back to older commits.",
+                )
+            assert selection.selected is not None
+            if selection.candidates:
+                _warn_about_candidates(selection.selected, selection.candidates)
+            report = assemble_failure_report(
+                client,
+                repo_str,
+                selection.selected,
+                no_pr=no_pr,
+                no_history=no_history,
+                max_history=max_history,
+            )
+            _print_report_warnings(report)
+            _emit_report(
+                report,
+                json_output=json_output,
+                no_color=no_color,
+                error_lines=error_lines,
+            )
+            _ = force
+    except typer.Exit:
+        raise
+    except PRNotFoundError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+    except Exception as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        if verbose:
+            console.print_exception()
+        raise typer.Exit(1) from None
+
+
+@gh_app.command("patterns")
+def patterns_command(
+    ctx: typer.Context,
+    repo: str | None = typer.Option(
+        None, "--repo", "-r", help="Repository in owner/repo format. Auto-detected from git remote."
+    ),
+    workflow: str | None = typer.Option(
+        None, "--workflow", help="Only include scans of this workflow file (e.g. ci.yml)."
+    ),
+    since: str | None = typer.Option(
+        None, "--since", help="Limit errors to a time window such as 7d or 14d."
+    ),
+    scan: bool = typer.Option(
+        False,
+        "--scan",
+        help="Scan up to N recent failed runs before aggregating (N defaults to 10).",
+    ),
+    scan_runs: int | None = typer.Argument(None, hidden=True, metavar="N"),
+    json_output: bool = typer.Option(False, "--json", "-j", help="Output as JSON."),
+    no_color: bool = typer.Option(False, "--no-color", help="Disable colored output."),
+    token: str | None = typer.Option(None, "--token", help="GitHub API token."),
+) -> None:
+    """Show repeated errors aggregated from complete cached history scans.
+
+    Without --scan this is a cache-only read: no network and no token are used.
+    With --scan [N] it first scans up to N recent failed runs (default 10).
+    """
+    verbose = ctx.obj.get("verbose", False)
+    if since is not None:
+        try:
+            parse_since_days(since)
+        except ValueError as exc:
+            console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(2) from exc
+    if scan_runs is not None and not scan:
+        console.print("[red]Error:[/red] N must follow --scan (e.g. gh patterns --scan 20).")
+        raise typer.Exit(2)
+    limit = (10 if scan_runs is None else scan_runs) if scan else None
+    if limit is not None and (limit < 1 or limit > _MAX_SCAN_RUNS):
+        console.print(
+            f"[red]Error:[/red] --scan count must be between 1 and {_MAX_SCAN_RUNS}."
+        )
+        raise typer.Exit(2)
+
+    repo_str = _resolve_repo_or_exit(repo)
+    try:
+        if limit is not None:
+            resolved_token = _resolve_token_or_exit(token)
+            console.print("[dim]Authenticated as ci-context user[/dim]")
+            with GitHubClient(resolved_token, repo_str) as client:
+                _check_rate_limit(client)
+                _apply_config_patterns()
+                scan_warnings = scan_recent_failed_runs(
                     client,
                     repo_str,
-                    run_info,
-                    errors,
-                    max_history,
-                    warnings=report_warnings,
+                    limit,
+                    workflow_file=workflow,
+                    progress=lambda message: console.print(Text(message, style="dim")),
                 )
+                for warning in scan_warnings:
+                    console.print(
+                        Text(f"Warning [{warning.source}]: {warning.message}", style="yellow")
+                    )
+        report = aggregate_patterns(repo_str, workflow_file=workflow, since=since)
+        if json_output:
+            typer.echo(render_patterns_json(report))
+        else:
+            typer.echo(render_patterns(report, no_color=no_color))
+    except typer.Exit:
+        raise
+    except Exception as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        if verbose:
+            console.print_exception()
+        raise typer.Exit(1) from None
 
-            report = FailureReport(
-                run=run_info,
-                errors=errors,
-                commit=commit,
-                pr=pr,
-                history=history,
-                warnings=report_warnings,
-                log_coverage=extraction.coverage,
+
+@gh_app.command("compare")
+def compare_command(
+    ctx: typer.Context,
+    run_a: int = typer.Argument(..., help="Baseline GitHub Actions run ID."),
+    run_b: int = typer.Argument(..., help="Newer GitHub Actions run ID."),
+    repo: str | None = typer.Option(
+        None, "--repo", "-r", help="Repository in owner/repo format. Auto-detected from git remote."
+    ),
+    attempt_a: int | None = typer.Option(None, "--attempt-a", help="Attempt number for run A."),
+    attempt_b: int | None = typer.Option(None, "--attempt-b", help="Attempt number for run B."),
+    json_output: bool = typer.Option(False, "--json", "-j", help="Output as JSON."),
+    no_color: bool = typer.Option(False, "--no-color", help="Disable colored output."),
+    token: str | None = typer.Option(None, "--token", help="GitHub API token."),
+) -> None:
+    """Compare extracted errors between two runs (new / persisting / resolved)."""
+    verbose = ctx.obj.get("verbose", False)
+    if attempt_a is not None and attempt_a < 1:
+        console.print("[red]Error:[/red] --attempt-a must be at least 1.")
+        raise typer.Exit(1)
+    if attempt_b is not None and attempt_b < 1:
+        console.print("[red]Error:[/red] --attempt-b must be at least 1.")
+        raise typer.Exit(1)
+    resolved_token, repo_str = _resolve_auth_and_repo(token, repo)
+    try:
+        with GitHubClient(resolved_token, repo_str) as client:
+            _check_rate_limit(client)
+            _apply_config_patterns()
+            run_info_a = get_run(client, repo_str, run_a, attempt=attempt_a)
+            extraction_a = extract_errors_from_jobs(
+                client, repo_str, get_failed_jobs(client, repo_str, run_a, attempt=attempt_a)
             )
-            for warning in report_warnings:
+            run_info_b = get_run(client, repo_str, run_b, attempt=attempt_b)
+            extraction_b = extract_errors_from_jobs(
+                client, repo_str, get_failed_jobs(client, repo_str, run_b, attempt=attempt_b)
+            )
+            comparison_warnings: list[ReportWarning] = []
+            for label, extraction in (("A", extraction_a), ("B", extraction_b)):
+                for warning in extraction.warnings:
+                    comparison_warnings.append(
+                        ReportWarning(
+                            source=warning.source,
+                            message=f"Run {label}: {warning.message}",
+                        )
+                    )
+            cache_extraction_result(
+                client, repo_str, run_info_a, extraction_a, warnings=comparison_warnings
+            )
+            cache_extraction_result(
+                client, repo_str, run_info_b, extraction_b, warnings=comparison_warnings
+            )
+            comparison = build_run_comparison(
+                run_info_a, extraction_a.errors, run_info_b, extraction_b.errors
+            )
+            comparison.warnings = comparison_warnings
+            for warning in comparison.warnings:
                 console.print(
                     Text(f"Warning [{warning.source}]: {warning.message}", style="yellow")
                 )
-
-            # Render to stdout only — all status messages already went to stderr.
             if json_output:
-                typer.echo(render_json(report))
+                typer.echo(render_comparison_json(comparison))
             else:
-                typer.echo(render_report(report, no_color=no_color, error_lines=error_lines))
-
-    except RunNotFoundError as e:
-        console.print(f"[red]Error:[/red] {e}")
-        raise typer.Exit(1) from e
-    except AttemptNotFoundError as e:
-        console.print(f"[red]Error:[/red] {e}")
-        raise typer.Exit(1) from e
+                typer.echo(render_comparison(comparison, no_color=no_color))
     except typer.Exit:
-        # typer.Exit inherits from RuntimeError -> Exception, so it would be
-        # swallowed by the generic except below; re-raise it explicitly.
         raise
-    except Exception as e:
-        console.print(f"[red]Error:[/red] {e}")
+    except (RunNotFoundError, AttemptNotFoundError) as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(1) from exc
+    except Exception as exc:
+        console.print(f"[red]Error:[/red] {exc}")
         if verbose:
             console.print_exception()
         raise typer.Exit(1) from None
