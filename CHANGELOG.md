@@ -2,6 +2,15 @@
 
 All notable changes to ci-context are documented here.
 
+## [Unreleased]
+
+- Prepared the composite Action for a GitHub Marketplace listing: the top-level
+  description is now under the 125-character limit, `author` and `branding`
+  (Feather `file-text`, orange) are declared, and setup-uv caching is disabled
+  because the action checkout is not the caller's workspace.
+- The Action usage comment now shows the verified separate `report` job form.
+- README (English and Chinese) opens with the GitHub Action quick start.
+
 ## [0.4.0] - 2026-12-29
 
 This release consolidates the complete PRD scope planned for 0.2.0, 0.3.0 and

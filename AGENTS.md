@@ -16,9 +16,10 @@ criteria. A private temporary repository verified a real failed run's log
 extraction and history matching, `gh last` / `gh pr` / `gh patterns` /
 `gh compare`, the composite Action writing a full report to Step Summary, and
 PR comment created→updated idempotency with no masking of the original
-failure. The published `@v0.4.0` tag form should be smoke-tested after the
-release tag exists; the end-to-end run used a local composite-action copy of
-the verified working tree. There is no
+failure. The original end-to-end run used a local composite-action copy of the
+verified working tree; a later smoke test (2026-12-29, private repo
+`TBNLZLDYD/ci-context-smoke-20261229-133452`, run 52457983664) verified the
+published `@v0.4.0` tag form. There is no
 `architecture.md`; this file, the README, and `docs/PRD.md` are the current
 sources of truth.
 
@@ -146,11 +147,22 @@ None currently known. The 2026-12-27 audit fixes are covered by the test suite (
   are recorded in `docs/VALIDATION.md`.
 - The e2e used `uses: ./ci-context-action` with the current working tree copied
   into the temp repo, before the 0.4.0 commits and release tag existed. The
-  remote `@v0.4.0` reference should be smoke-tested after tagging.
+  published `@v0.4.0` tag was smoke-tested afterwards in the private temp repo
+  `TBNLZLDYD/ci-context-smoke-20261229-133452` (run 52457983664; deleted after
+  verification): `test` failed as intended, `report` succeeded, the overall
+  run stayed `failure`, and the Step Summary held the full report. Details are
+  in `docs/VALIDATION.md`.
 - A real run found that putting `if: failure()` on the Action step inside a
   dedicated `needs` job skips it (no earlier step failed in that job). The
   example and docs now put the condition on the job only; `tests/test_action.py`
   guards this.
+- Run the Action in a separate `report` job after the failing job. Inside the
+  still-running failing job its conclusion is not yet `failure`, so it is not
+  part of the failed-job set whose logs are extracted.
+- Marketplace metadata (`branding`, description under 125 characters, author)
+  is in `action.yml`. Listing a new release in the Marketplace still requires
+  ticking "Publish this Action to the GitHub Marketplace" while creating that
+  release in the GitHub UI.
 
 `run_metadata` is no longer a missing feature: completed snapshots are cached by attempt and consulted by `get_run` within the 7-day TTL.
 

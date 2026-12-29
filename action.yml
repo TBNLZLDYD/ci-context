@@ -1,8 +1,7 @@
 name: ci-context Failure Report
+author: TBNLZLDYD
 description: >-
-  Generate the ci-context Markdown report for a failed workflow run and append
-  it to the job's Step Summary. The action fails if analysis fails and never
-  changes the original job conclusion.
+  Append a deterministic GitHub Actions failure report to the job's Step Summary.
 
 # Minimum permissions for the calling job:
 #   permissions:
@@ -13,24 +12,32 @@ description: >-
 # `ci-context ... --comment` additionally needs `pull-requests: write`; this
 # action only writes the Step Summary and never posts PR comments.
 #
-# Usage (place the step after the commands that can fail):
-#   If you move this into a separate `report` job that has `needs: test` and a
-#   job-level `if: failure()`, do NOT repeat `if: failure()` on the step: no
-#   step inside the new job has failed, so that condition would skip the action.
+# Usage: run the action in a separate `report` job that depends on the job whose
+# failure should be analyzed. The job-level `if: failure()` is required; do NOT
+# repeat it on the action step, because no earlier step in the new job has
+# failed and the condition would evaluate false.
+#
 #   permissions:
 #     contents: read
 #     actions: read
 #     pull-requests: read
-#   steps:
-#     - name: Build and test
-#       run: uv run pytest -q
-#     - name: Analyze failed run
+#   jobs:
+#     test:
+#       runs-on: ubuntu-latest
+#       steps:
+#         - name: Build and test
+#           run: uv run pytest -q
+#     report:
+#       needs: test
 #       if: failure()
-#       uses: TBNLZLDYD/ci-context@v0.4.0
-#       with:
-#         run-id: ${{ github.run_id }}
-#         github-token: ${{ secrets.GITHUB_TOKEN }}
-#         repo: ${{ github.repository }}
+#       runs-on: ubuntu-latest
+#       steps:
+#         - name: Analyze failed run
+#           uses: TBNLZLDYD/ci-context@v0.4.0
+#           with:
+#             run-id: ${{ github.run_id }}
+#             github-token: ${{ secrets.GITHUB_TOKEN }}
+#             repo: ${{ github.repository }}
 #
 # The CLI runs from this action's own checkout (`GITHUB_ACTION_PATH`), so the
 # action ref and the CLI version always match and a PyPI release is not
@@ -57,6 +64,10 @@ runs:
   steps:
     - name: Install uv
       uses: astral-sh/setup-uv@v5
+      with:
+        # The action's checkout is not the caller's workspace; caching it would
+        # only add "no uv.lock" warnings to every run.
+        enable-cache: false
 
     - name: Write ci-context report to Step Summary
       shell: bash
@@ -78,3 +89,7 @@ runs:
         uv run --quiet --no-dev --project "$GITHUB_ACTION_PATH" \
           ci-context "${args[@]}" > "$report_file"
         cat "$report_file" >> "$GITHUB_STEP_SUMMARY"
+
+branding:
+  icon: file-text
+  color: orange

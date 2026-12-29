@@ -1,7 +1,7 @@
 # 验证记录（2026-12-29）
 
 本记录区分**自动化验证**、**真实 GitHub 只读冒烟**和**临时私有测试仓库端到端验证**。
-所有外部写入只发生在按用户要求新建的临时测试仓库，原 `ci-context` 仓库没有提交。
+0.4.0 功能验证阶段的外部写入只发生在按用户要求新建的临时测试仓库。
 
 ## 自动化质量门
 
@@ -64,12 +64,38 @@ job 级 `if: failure()` 时，再给 Action step 加 `if: failure()` 会因为�
 失败步骤而跳过 Action。已修正 `examples/ci-context-report.yml`、`action.yml` 使用说明、
 README/EXAMPLES 和 `tests/test_action.py`，修正后的真实运行确认 Action 执行成功。
 
+## 已发布标签 `v0.4.0` 的 Action 冒烟（2026-12-29 下午补测）
+
+为确认 README 中 `uses: TBNLZLDYD/ci-context@v0.4.0` 的远程标签形式可用，新建临时私有
+仓库 `TBNLZLDYD/ci-context-smoke-20261229-133452`，workflow 不复制本地代码，直接引用
+公开标签：
+
+- run `52457983664`（临时仓库验证后删除）；
+- `test` job 故意抛出 Python `ValueError`，`report` job 使用 `needs: test` + job 级
+  `if: failure()`，调用 `TBNLZLDYD/ci-context@v0.4.0`；
+- 整体结论 `failure`（原始失败未被掩盖），`test` = failure，`report` = success；
+  `uv` 安装、CLI 执行、写入 Step Summary 全部成功；
+- 从 runner 的 `_runner_file_commands/step_summary_*`（排除同名的 `-scrubbed` 副本）读到
+  单份 1626 字节的 Step Summary：`# CI Failure Report`、Run Overview、Extracted
+  Errors、Commit Context、History Pattern、Quick Actions 章节齐全，并提取出
+  `Python Traceback` / `forced failure for ci-context published-action smoke test` /
+  `<string>:1`（high confidence）；内容不含 token 形态字符串；
+- runner 会在同目录保留一份 `step_summary_*-scrubbed` 副本，直接通配会把同一份报告拼接
+  两次；真实 Step Summary 只有一份；
+- 这次冒烟使用的是 `report` job 写法，与 README 顶部推荐写法一致。Action 内仍使用
+  `--force`，因为 Action 执行时整体 run 尚未结束。
+
+冒烟日志还暴露了两项可改进点，已在后续提交中处理：setup-uv 因 action checkout 不是
+workspace 而探测不到 `uv.lock`，产生缓存相关警告，Action 已显式 `enable-cache: false`；
+Action 头部注释原先给出的“同 job 失败后运行”示例已改为经实测的独立 `report` job 写法
+（同 job 内当前 job 尚未结束，不会被当作 failed job 读取日志）。
+
 ## 结论与保留项
 
 - 自动化质量门全部通过；真实临时仓库中已验证失败日志提取、历史匹配、`gh last` / `gh pr` /
   `gh patterns` / `gh compare`、真实 composite Action 写入 Step Summary、真实 PR 评论
   created→updated 幂等更新，以及原失败结论未被掩盖。
-- `uses: TBNLZLDYD/ci-context@v0.4.0` 的标签形式需在发布该标签后复核；验证阶段执行的
-  是同一工作树复制出的本地 composite action，而不是远端标签。
+- `uses: TBNLZLDYD/ci-context@v0.4.0` 的标签形式已于 2026-12-29 下午用临时私有仓库
+  补测通过（见上一节）。
 - 临时私有仓库已按用户要求删除；上述 run ID 仅作为历史验证记录保留，不再对应可访问的
   GitHub 页面。没有向原仓库写入测试 PR 评论。

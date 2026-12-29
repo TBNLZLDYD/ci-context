@@ -112,6 +112,33 @@ class TestCompositeAction(unittest.TestCase):
         # The token must arrive through the workflow secret, never a default.
         self.assertNotIn("default:", inputs["github-token"])
 
+    def test_marketplace_description_is_under_the_limit(self):
+        # The Marketplace release form rejects descriptions of 125+ characters
+        # and expects the top-level description to read as one sentence.
+        match = re.search(r"(?ms)^description:\s*>-\s*\n((?:[ \t]+[^\n]*\n?)+)", self.text)
+        self.assertIsNotNone(match, "action.yml has no folded description")
+        assert match is not None
+        description = " ".join(match.group(1).split())
+        self.assertLess(len(description), 125)
+        self.assertNotIn("\n", description)
+
+    def test_marketplace_branding_is_declared(self):
+        # Marketplace validates the icon against Feather v4.28 and the color
+        # against a fixed set; both are required before the release form lets
+        # the action be published.
+        match = re.search(
+            r"(?ms)^branding:\s*\n  icon:\s*([a-z0-9-]+)\s*\n  color:\s*([a-z-]+)\s*$",
+            self.code,
+        )
+        self.assertIsNotNone(match, "action.yml has no complete branding block")
+        assert match is not None
+        icon, color = match.groups()
+        self.assertEqual(icon, "file-text")
+        self.assertIn(
+            color,
+            {"white", "yellow", "blue", "green", "orange", "red", "purple", "gray-dark"},
+        )
+
     def test_runtime_writes_markdown_to_step_summary(self):
         scripts = _run_scripts(self.code)
         self.assertTrue(scripts, "action.yml has no run script")
