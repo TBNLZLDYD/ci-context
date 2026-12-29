@@ -1,6 +1,7 @@
 # ci-context
 
 [![CI](https://github.com/TBNLZLDYD/ci-context/actions/workflows/ci.yml/badge.svg)](https://github.com/TBNLZLDYD/ci-context/actions/workflows/ci.yml)
+[![GitHub Marketplace](https://img.shields.io/badge/Marketplace-ci--context%20Failure%20Report-2F81F7)](https://github.com/marketplace/actions/ci-context-failure-report)
 [![PyPI version](https://img.shields.io/pypi/v/ci-context)](https://pypi.org/project/ci-context/)
 [![PyPI downloads](https://img.shields.io/pepy/dm/ci-context)](https://pepy.tech/project/ci-context)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -26,8 +27,9 @@ ID，它会自动抓取并综合所有相关上下文——错误、commit diff�
 ## 直接加进 workflow（无需安装）
 
 最省事的方式是用仓库自带的 composite Action：不用装 Python、不走 PyPI、只读
-权限，报告直接出现在失败 run 的 **Step Summary**。把它放进一个依赖失败 job 的
-独立 `report` job：
+权限，报告直接出现在失败 run 的 **Step Summary**。该 Action 已上架
+[GitHub Marketplace](https://github.com/marketplace/actions/ci-context-failure-report)。
+把它放进一个依赖失败 job 的独立 `report` job：
 
 ```yaml
 on: [push, pull_request]

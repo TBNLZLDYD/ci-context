@@ -21,7 +21,9 @@ verified working tree; a later smoke test (2026-12-29, private repo
 `TBNLZLDYD/ci-context-smoke-20261229-133452`, run 52457983664) verified the
 published `@v0.4.0` tag form. 0.4.1 is a packaging/metadata patch: the Action
 carries Marketplace-ready metadata and docs/examples reference `@v0.4.1`;
-CLI behaviour is unchanged. There is no
+CLI behaviour is unchanged. The Action is listed on the
+[GitHub Marketplace](https://github.com/marketplace/actions/ci-context-failure-report).
+There is no
 `architecture.md`; this file, the README, and `docs/PRD.md` are the current
 sources of truth.
 
@@ -161,9 +163,10 @@ None currently known. The 2026-12-27 audit fixes are covered by the test suite (
   still-running failing job its conclusion is not yet `failure`, so it is not
   part of the failed-job set whose logs are extracted.
 - Marketplace metadata (`branding`, description under 125 characters, author)
-  is in `action.yml`. Listing a new release in the Marketplace still requires
-  ticking "Publish this Action to the GitHub Marketplace" while creating that
-  release in the GitHub UI.
+  is in `action.yml`. The Action (`ci-context Failure Report`) is listed on the
+  GitHub Marketplace as of v0.4.1; publishing a future release to the
+  Marketplace still requires ticking "Publish this Action to the GitHub
+  Marketplace" while creating that release in the GitHub UI.
 
 `run_metadata` is no longer a missing feature: completed snapshots are cached by attempt and consulted by `get_run` within the 7-day TTL.
 

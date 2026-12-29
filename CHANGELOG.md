@@ -14,6 +14,8 @@ Packaging and metadata patch; CLI behaviour is unchanged from 0.4.0.
 - README (English and Chinese) opens with the GitHub Action quick start.
 - Documented the smoke test of the published `@v0.4.0` Action; the README and
   examples now reference `@v0.4.1`.
+- Listed `ci-context Failure Report` on the
+  [GitHub Marketplace](https://github.com/marketplace/actions/ci-context-failure-report).
 
 ## [0.4.0] - 2026-12-29
 

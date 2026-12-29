@@ -1,6 +1,7 @@
 # ci-context
 
 [![CI](https://github.com/TBNLZLDYD/ci-context/actions/workflows/ci.yml/badge.svg)](https://github.com/TBNLZLDYD/ci-context/actions/workflows/ci.yml)
+[![GitHub Marketplace](https://img.shields.io/badge/Marketplace-ci--context%20Failure%20Report-2F81F7)](https://github.com/marketplace/actions/ci-context-failure-report)
 [![PyPI version](https://img.shields.io/pypi/v/ci-context)](https://pypi.org/project/ci-context/)
 [![PyPI downloads](https://img.shields.io/pepy/dm/ci-context)](https://pepy.tech/project/ci-context)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -38,8 +39,9 @@ error patterns with built-in Rust, C#, Ruby and PHP support.
 
 The fastest way to use ci-context is the bundled composite Action: no Python
 install, no PyPI step, read-only permissions, and the report lands in the
-failed run's **Step Summary**. Put it in a separate `report` job that depends
-on your failing job:
+failed run's **Step Summary**. It is listed on the
+[GitHub Marketplace](https://github.com/marketplace/actions/ci-context-failure-report).
+Put it in a separate `report` job that depends on your failing job:
 
 ```yaml
 on: [push, pull_request]
