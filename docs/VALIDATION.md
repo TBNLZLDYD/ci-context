@@ -70,7 +70,8 @@ README/EXAMPLES 和 `tests/test_action.py`，修正后的真实运行确认 Acti
 仓库 `TBNLZLDYD/ci-context-smoke-20261229-133452`，workflow 不复制本地代码，直接引用
 公开标签：
 
-- run `52457983664`（临时仓库验证后删除）；
+- run `52457983664`（临时私有仓库；写记录时当前 `gh` token 缺少 `delete_repo` scope，
+  仓库仍保留，待用户删除或授权后清理）；
 - `test` job 故意抛出 Python `ValueError`，`report` job 使用 `needs: test` + job 级
   `if: failure()`，调用 `TBNLZLDYD/ci-context@v0.4.0`；
 - 整体结论 `failure`（原始失败未被掩盖），`test` = failure，`report` = success；
@@ -97,5 +98,6 @@ Action 头部注释原先给出的“同 job 失败后运行”示例已改为�
   created→updated 幂等更新，以及原失败结论未被掩盖。
 - `uses: TBNLZLDYD/ci-context@v0.4.0` 的标签形式已于 2026-12-29 下午用临时私有仓库
   补测通过（见上一节）。
-- 临时私有仓库已按用户要求删除；上述 run ID 仅作为历史验证记录保留，不再对应可访问的
-  GitHub 页面。没有向原仓库写入测试 PR 评论。
+- 此前的 `ci-context-e2e-20261229-1240` 已按用户要求删除；本次公开标签冒烟用的
+  `ci-context-smoke-20261229-133452` 为私有临时仓库，因当前 token 无 `delete_repo`
+  scope 尚未删除，待用户手动删除或授权后清理。没有向原仓库写入测试 PR 评论。
