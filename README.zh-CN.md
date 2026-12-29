@@ -23,6 +23,48 @@ ID，它会自动抓取并综合所有相关上下文——错误、commit diff�
 （`--markdown`、PR 评论、GitHub Action / Step Summary），以及可扩展错误模式
 与 Rust、C#、Ruby、PHP 内置支持。
 
+## 直接加进 workflow（无需安装）
+
+最省事的方式是用仓库自带的 composite Action：不用装 Python、不走 PyPI、只读
+权限，报告直接出现在失败 run 的 **Step Summary**。把它放进一个依赖失败 job 的
+独立 `report` job：
+
+```yaml
+on: [push, pull_request]
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pytest -q              # 你现有的测试命令
+
+  report:
+    needs: test
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Analyze failed run
+        uses: TBNLZLDYD/ci-context@v0.4.0
+        with:
+          run-id: ${{ github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repo: ${{ github.repository }}
+```
+
+`test` 失败后，`report` job 会把六段式 Markdown 报告（Run Overview、Extracted
+Errors、Commit Context、PR Context、History Pattern、Quick Actions）追加到该
+run 的 Step Summary。注意 `if: failure()` 必须放在 job 上，不要重复放到 step
+上——新 job 里此前没有失败步骤，step 级条件会直接跳过。原始失败不会被掩盖；
+Action 从自己的 checkout 运行 `ci-context`，action 引用和 CLI 版本始终一致。
+完整示例见 [`examples/ci-context-report.yml`](examples/ci-context-report.yml)，
+下文是 CLI 的完整用法。
+
 ## 快速开始
 
 ```bash

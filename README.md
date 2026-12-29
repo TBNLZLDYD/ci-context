@@ -34,6 +34,51 @@ points (`gh last`, `gh pr`), cross-run trends and comparisons (`gh patterns`,
 (`--markdown`, PR comments, GitHub Action / Step Summary), and extensible
 error patterns with built-in Rust, C#, Ruby and PHP support.
 
+## Add it to your workflow (no install)
+
+The fastest way to use ci-context is the bundled composite Action: no Python
+install, no PyPI step, read-only permissions, and the report lands in the
+failed run's **Step Summary**. Put it in a separate `report` job that depends
+on your failing job:
+
+```yaml
+on: [push, pull_request]
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: pytest -q              # your existing test command
+
+  report:
+    needs: test
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Analyze failed run
+        uses: TBNLZLDYD/ci-context@v0.4.0
+        with:
+          run-id: ${{ github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repo: ${{ github.repository }}
+```
+
+When `test` fails, the `report` job appends the six-section Markdown report
+(Run Overview, Extracted Errors, Commit Context, PR Context, History Pattern,
+Quick Actions) to the run's Step Summary. The job-level `if: failure()` is
+required — do not repeat it on the action step, because no earlier step in the
+new job has failed and the step would be skipped. The original failure is
+never masked, and the Action runs `ci-context` from its own checkout, so the
+action ref and CLI version always match. See
+[`examples/ci-context-report.yml`](examples/ci-context-report.yml) for the
+complete example; the rest of this README covers the CLI.
+
 ## Quick Start
 
 ```bash
