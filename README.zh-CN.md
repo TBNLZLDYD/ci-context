@@ -18,6 +18,11 @@ ID，它会自动抓取并综合所有相关上下文——错误、commit diff�
 整条流水线**确定性、零 AI、本地优先**：基于正则的错误提取器 + 稳定的
 指纹匹配器 + SQLite 缓存，让每次运行既快又可审计。
 
+0.4.0 在现有链路上增加了自动入口（`gh last`、`gh pr`）、跨 run 趋势与比较
+（`gh patterns`、`gh compare`）、完全离线的本地日志分析（`log`）、可分享报告
+（`--markdown`、PR 评论、GitHub Action / Step Summary），以及可扩展错误模式
+与 Rust、C#、Ruby、PHP 内置支持。
+
 ## 快速开始
 
 ```bash
@@ -62,6 +67,18 @@ Actions。若部分上下文没抓全，报告会在靠前位置增加 Data Gaps
 - **可靠性** — 自动指数退避重试、速率限制预检并给出友好错误、10 秒网络
   超时、超大日志截断（头尾窗口 + `... (skipped N lines) ...` 标记）。
 - **两种输出格式** — Rich 彩色终端报告（默认）与符合 F6 schema 的 JSON（`--json`）。
+- **一条命令自动入口** — `gh last` 选择仓库最近的失败 run；`gh pr <n>` 只分析
+  PR 当前 head 上最近的失败 run，不回退到旧提交。
+- **趋势与对比** — `gh patterns` 按指纹聚合完整缓存扫描（不带 `--scan` 时不联网），
+  `gh compare` 输出新增、持续（exact / similar）与已解决。
+- **离线分析** — `log <path>`（`-` 读 stdin）复用 normalizer/extractor，不需要
+  token、不联网、不读写 GitHub 缓存；输出含每个错误的本地指纹。
+- **可分享报告** — `gh run --markdown`、对关联 PR 幂等更新评论的 `--comment`，
+  以及自动写入 `$GITHUB_STEP_SUMMARY` 的 composite Action。
+- **可扩展模式** — 在 `config.toml` 写 `[[patterns]]` 追加或覆盖规则；内置
+  Rust、C#、Ruby、PHP。非法规则逐条警告并跳过，危险正则结构在加载时拒绝。
+- **run 元数据缓存** — 完成的 run 快照按 `(run_id, repo, attempt)` 缓存，
+  7 天 TTL 内重复 `gh run` 可省去元数据 API 请求。
 
 ## 命令参考
 
@@ -79,6 +96,8 @@ Actions。若部分上下文没抓全，报告会在靠前位置增加 Data Gaps
 | `--max-history` | | `30` | 扫描的历史 run 数量。 |
 | `--error-lines` | | `5` | 每个错误展示的原始日志行数（上限 5——提取器最多保留 5 行）。 |
 | `--json` | `-j` | `false` | 输出符合 F6 schema 的 JSON。 |
+| `--markdown` | | `false` | 输出完整纯文本 Markdown 报告（与 `--json` 互斥）。 |
+| `--comment` | | `false` | 在本 run 关联 PR 上创建或更新 Markdown 报告评论。 |
 | `--no-color` | | `false` | 禁用 ANSI 彩色输出。 |
 | `--token` | | 配置文件 / `gh auth` | GitHub API token。 |
 
@@ -94,7 +113,86 @@ ci-context gh run 12345 --no-history --no-pr
 
 # 检查还在跑着的 run
 ci-context gh run 12345 --force
+
+# 可分享 Markdown 与幂等 PR 评论
+ci-context gh run 12345 --markdown > report.md
+ci-context gh run 12345 --comment
+
+# stdout 为 JSON，评论正文仍为 Markdown
+ci-context gh run 12345 --json --comment
 ```
+
+`--markdown` 与 `--json` 同时使用是 CLI 用法错误（退出码 2）。`--comment`
+独立于 stdout：即使加 `--json`，评论内容仍是 Markdown 报告。需要
+`pull-requests: write` 权限（经典 token 为 `repo` scope）。无关联 PR 或评论
+API 失败时，stderr 给出警告、报告照常输出、退出码仍为 0。隐藏的 per-run
+标记保证同一 run 重复执行只更新已有评论，不堆积新评论。
+
+### `ci-context gh last`
+
+分析当前仓库最近的失败 run（`failure`、`timed_out`、`startup_failure`），
+最多回看最近 100 个 run。等价于找到 run 后执行 `gh run <id>`。
+
+| 选项 | 默认值 | 描述 |
+|------|--------|------|
+| `--repo` / `-r` | 从 git remote 推断 | 仓库标识 `owner/repo`。 |
+| `--workflow` | 所有 workflow | 只考虑该 workflow 文件（如 `ci.yml`）。 |
+| `--no-history`、`--no-pr`、`--max-history` | 同 `gh run` | 分析上下文选项。 |
+| `--error-lines`、`--json`、`--markdown`、`--no-color`、`--force`、`--token` | 同 `gh run` | 输出与认证选项。 |
+
+多个失败候选时，默认分析最新一个，并在 **stderr** 列出其他候选的 run ID、
+workflow 名称和 URL；不提供交互选择。窗口内没有失败时给出提示、退出码 0；
+加 `--json` 时 stdout 是合法的 `{"status":"no_failed_run","message":"..."}`。
+
+### `ci-context gh pr <number>`
+
+解析 PR 当前 head SHA，只分析该 head 上最近的失败 run。选项与 `gh last`
+相同（同样支持 `--workflow`）。当前 head 没有失败 run 时明确提示并退出 0，
+**不会回退到旧提交**；PR 不存在、认证、限流或网络错误退出 1。
+
+```bash
+ci-context gh pr 123
+ci-context gh pr 123 --workflow ci.yml --no-history
+ci-context gh pr 123 --json
+```
+
+### `ci-context gh patterns`
+
+聚合缓存中完整扫描的错误指纹。不带 `--scan` 时是**纯缓存只读视图**，不发起
+任何网络请求、不解析 token。输出始终披露覆盖范围（完整缓存扫描数、缓存扫描
+时间范围和错误时间范围）；空结果会解释原因并提示 `gh run` 或 `--scan`，
+不会表述为“没有反复出现的错误”。
+
+```bash
+ci-context gh patterns
+ci-context gh patterns --since 7d --json
+ci-context gh patterns --scan                 # 先扫描最近 10 个失败 run
+ci-context gh patterns --scan 20 --workflow ci.yml --since 14d
+```
+
+`--scan [N]`（N 默认 10，最大 100）复用有界历史扫描流程，优先使用 7 天内完整
+缓存记录，否则扫描并写回。进度与失败警告走 stderr。部分失败的扫描只记为
+`partial`，不参与聚合，下次重试。
+
+每行包含错误类型与规范化消息、出现次数（同一 `(run_id, attempt)` 的同指纹
+只计一次，不同 attempt 分别计）、涉及 run 数、首次/最近出现时间、最近 run ID
+和指纹。排序为出现次数降序，其次最近出现时间降序。`--since` 支持 `7d`、`14d`
+这样的天窗口；底层扫描仍受缓存 TTL 约束。
+
+### `ci-context gh compare <runA> <runB>`
+
+重新提取并比较两个 run 的错误，输出 **新增**（仅 B）、**持续**（A、B 都有）
+和 **已解决**（仅 A）。指纹相同为 `exact`；同一 `error_type` 且规范化消息
+相似度 >0.8 为 `similar`。默认比较各自最新 attempt，可用 `--attempt-a` /
+`--attempt-b` 指定；扫描结果会完整/部分写回缓存。
+
+```bash
+ci-context gh compare 12345 12346
+ci-context gh compare 12345 12346 --attempt-a 1 --attempt-b 2 --json
+```
+
+两个命令都接受 `--repo`、`--token`、`--json`、`--no-color`；stdout 只包含渲染
+结果，进度和警告在 stderr。
 
 ### `ci-context gh recent`
 
@@ -133,6 +231,69 @@ ci-context gh recent --repo owner/repo --limit 20
 ci-context gh repo owner/repo
 ci-context gh repo owner/repo --limit 25 --json
 ```
+
+### `ci-context log <path>`
+
+用与 GitHub Actions 日志相同的 normalizer 和 extractor 分析本地日志文件；
+`<path>` 为 `-` 时读 stdin。该命令**完全离线**：不联网、不需要 token、不读
+写 GitHub 缓存；指纹本地计算并写入输出。终端和 JSON 都明确标识离线模式，
+不出现 commit / PR / history / Quick Actions 等章节，也不填充假数据。
+
+| 选项 | 默认值 | 描述 |
+|------|--------|------|
+| `--json` / `-j` | `false` | 仅离线字段的 JSON（`mode: "offline"`，含每个错误的指纹）。 |
+| `--encoding` | `utf-8` | 输入编码；默认自动去除 UTF-8 BOM。 |
+| `--language` | 所有已注册语言 | 限定提取语言，如 `python`、`node`、`go`、`rust`、`csharp`、`ruby`、`php`。 |
+| `--error-lines` | `5` | 每个错误的原始日志行数（上限 5）。 |
+| `--no-color` | `false` | 终端输出去除 ANSI。 |
+
+```bash
+ci-context log ./build.log
+ci-context log ./build.log --language rust --json
+cat build.log | ci-context log -
+ci-context log ./latin1.log --encoding cp1252
+```
+
+解码失败、未知编码/语言、文件不可读退出 1，并给出可操作提示（不打印
+traceback）。成功分析但没有匹配错误时退出 0 且明确提示。超过 2000 行或
+10MB 的日志复用头尾窗口与跳过标记，不会因文件过大而失控。
+
+### Markdown、PR 评论与 GitHub Action
+
+`gh run --markdown` 把完整报告（含所有警告、置信度与 Quick Actions）渲染为
+无 ANSI 的 Markdown，`--comment` 复用同一渲染器。仓库内的
+[composite Action](action.yml) 可在工作流失败时自动运行并把报告写入 Step
+Summary，完整示例见 [示例 workflow](examples/ci-context-report.yml)。
+
+```yaml
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  report:
+    needs: test
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Analyze failed run
+        uses: TBNLZLDYD/ci-context@v0.4.0
+        with:
+          run-id: ${{ github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repo: ${{ github.repository }}
+```
+
+在独立的 `report` job 中不要在 Action step 上再写 `if: failure()`：失败条件
+应放在带 `needs` 的 job 上，新 job 内此前没有失败步骤，step 级条件反而会跳过
+报告。只有在同一 job 内紧跟可能失败的步骤时，step 级 `if: failure()` 才正确。
+
+Action 只安装 `uv`，从 `GITHUB_ACTION_PATH` 运行检出的 CLI，只写
+`$GITHUB_STEP_SUMMARY`，不需要 PyPI 发布，也只需要读取 actions / contents /
+PR 的权限；它不会掩盖原始失败，分析失败时该步骤同样失败。Action 本身不发
+评论；如需评论，另行执行 `gh run <id> --comment` 并给 token 最小化的
+`pull-requests: write` 权限，切勿把 token 传到不可信参数或打印到日志。
 
 ### `ci-context cache …`
 
@@ -180,6 +341,43 @@ ci-context cache clear
 若以上三种方式都拿不到 token，命令会以 `AuthError` 退出，错误信息会
 列出所有尝试过的方法。
 
+## 自定义错误模式
+
+同一个 `config.toml` 支持 `[[patterns]]`。只含 `token` 的旧配置无需改动。
+用户规则与内置规则按 `language` + `name` 合并：同语言同名覆盖内置规则，其余
+追加。Rust、C#、Ruby、PHP 已内置，`log --language` 与自动提取无需配置即可用。
+
+```toml
+token = "ghp_xxxxxxxxxxxxxxxxxxxx"
+
+[[patterns]]
+name = "Internal build failure"
+language = "internal"
+start_pattern = '^BUILD FAILED:'
+message_pattern = '^BUILD FAILED:\s*(.+)$'
+location_pattern = 'at (.+?\.int):(\d+):(\d+)'
+end_condition = "next_start"
+```
+
+正则推荐使用 TOML **单引号字面量字符串**（如上），这样 `\s`、`\d` 的反斜杠
+不会被 TOML 转义；若用双引号，必须把每个反斜杠写成 `\\`。`message_pattern`
+必须包含至少一个捕获组。PRD 示例中的三组 `location_pattern`（文件、行、列）
+也可直接使用，报告会规范化为 `file:line`；同样支持 0/1/2 组。
+
+字段：`name`、`language`、`start_pattern`、`message_pattern`，可选
+`location_pattern`、`end_condition`（`blank_line` / `next_start` / `eof` /
+`fixed_lines`，默认 `next_start`）、`block_size`（默认 1，用于
+`fixed_lines`）、`end_pattern`、`context_pattern`、`location_select`
+（`first`/`last`，默认 `first`）。
+
+校验逐条进行、不阻断 CLI：缺失/类型错误字段、非法正则、非法枚举、
+`message_pattern` 无捕获组、超过资源上限或危险正则都会给出带规则名与字段的
+警告并只跳过该条，token 与其他规则继续工作。资源上限：用户规则最多 50 条、
+单条正则最长 500 字符、有界重复次数最多 10000；`(a+)+`、`(a|aa)+` 这类
+嵌套/歧义量词在加载时拒绝，以避免大日志上的灾难性回溯。详见
+[EXAMPLES.md 的配置示例](EXAMPLES.md#9-custom-pattern-config--offline-rust-analysis)
+（英文示例文档）。
+
 ## 报告结构
 
 `ci-context gh run <id>` 组装一份 `FailureReport`，并以六段式（终端）或
@@ -209,8 +407,9 @@ attempt；不存在的 attempt 会明确报错。
 ## 系统要求
 
 - **Python 3.11+**（用到 `tomllib`、`match` 语句与现代类型注解）。
-- 一枚能访问目标仓库的 **GitHub API token**——通过上述三种认证方式之一获取。
-- 能访问 `api.github.com` 的网络。
+- `gh ...` 命令需要能访问目标仓库的 **GitHub API token**（上述三种方式之一）
+  和到 `api.github.com` 的网络；不带 `--scan` 的 `gh patterns` 与
+  `ci-context log` 不需要两者。
 
 网络说明：`GitHubClient` 存活期间会屏蔽环境变量和 Windows 注册表中的代理
 设置。不要在同一个进程里同时创建多个 `GitHubClient`；关闭其中一个会把
@@ -251,9 +450,10 @@ uv run pytest
 | 配置文件 | `~/.config/ci-context/config.toml`（尊重 `$XDG_CONFIG_HOME`） | `%APPDATA%\ci-context\config.toml` |
 | 缓存 TTL | 7 天（懒过期） | 7 天（懒过期） |
 
-缓存保存错误指纹、按 attempt 记录的扫描状态（是否完整、哪些 job 失败）
-与 run 元数据——不写原始日志，也不写 token。缓存结构升级时会丢弃旧缓存表
-并重建。
+缓存保存错误指纹、按 attempt 记录的扫描状态（是否完整、哪些 job 失败），
+以及按 `(run_id, repo, attempt)` 索引的 run 元数据——不写原始日志，也不写
+token。完成的 run 快照在 7 天 TTL 内复用，进行中的 run 不缓存。缓存结构升级
+时会丢弃旧缓存表并重建。
 
 ## 许可证
 

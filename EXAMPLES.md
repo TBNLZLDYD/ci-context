@@ -14,6 +14,11 @@
 > success/failure runs. Treat the numeric values below as historical captures,
 > not as a guaranteed current-output diff.
 >
+> **0.4.0 update:** sections 1–7 remain historical real-run captures. Sections
+> 8–14 are illustrative examples generated with the current 0.4.0 renderers
+> and fixed sample data; they document the present command shapes and schemas,
+> not live GitHub data. Run them against your own repository for real values.
+>
 > **Shape of each example.** Every example below follows the same pattern:
 >
 > 1. The **command** being run (real arguments, run ID, commit SHA)
@@ -426,6 +431,280 @@ Cache cleared: 236 row(s) removed.
 
 ---
 
+## 8. `gh last` and `gh pr` — automatic run selection
+
+`gh last` chooses the newest failure (`failure`, `timed_out` or
+`startup_failure`) in the last 100 runs. With several candidates, only the
+newest is analyzed; the rest are tips on stderr, never stdout.
+
+```bash
+ci-context gh last --repo owner/repo --json
+```
+
+Example stderr:
+
+```text
+Authenticated as ci-context user
+Multiple failed runs found; analyzing the latest run 12346 (CI).
+  Other candidate: run 12345 — Old CI — https://github.com/owner/repo/actions/runs/12345
+```
+
+stdout is exactly the same JSON report as `ci-context gh run 12346 --json`.
+`gh pr 123 --json` resolves the PR's current head and adds that SHA as an API
+filter; it never falls back to older commits. If nothing failed, the JSON-only
+form is a valid marker instead of an empty document:
+
+```json
+{
+  "status": "no_failed_run",
+  "message": "No failed workflow runs for PR #123 on its current head 0123456789ab; not falling back to older commits."
+}
+```
+
+Without `--json`, a no-failure run exits 0 with only a readable stderr message.
+
+## 9. Custom pattern config & offline Rust analysis
+
+`~/.config/ci-context/config.toml` (`%APPDATA%\ci-context\config.toml` on Windows)
+can hold both the token and user patterns. Regexes use TOML literal strings so
+backslashes stay untouched:
+
+```toml
+token = "ghp_xxxxxxxxxxxxxxxxxxxx"
+
+[[patterns]]
+name = "Internal build failure"
+language = "internal"
+start_pattern = '^BUILD FAILED:'
+message_pattern = '^BUILD FAILED:\s*(.+)$'
+location_pattern = 'at (.+?\.int):(\d+):(\d+)'
+end_condition = "next_start"
+```
+
+The PRD's three-group location regex is accepted directly and reported as
+`file:line`. Malformed rules (missing fields, bad regex/enums, no message
+capture group, unsafe nested quantifiers, over limits) are warned about on
+stderr and skipped without losing the token or valid rules.
+
+Rust is built in, so no config is required:
+
+```bash
+ci-context log tests/fixtures/rust_errors.log --language rust --no-color
+```
+
+```text
+Offline Mode: Offline Log Analysis — tests/fixtures/rust_errors.log
+Encoding: utf-8 · Language: rust
+
+Extracted Errors (5 found)
+[high] Rust panic (legacy) - index out of bounds: the len is 3 but the index is 5
+  File: src/old.rs:10
+  Occurrence: 1
+  Fingerprint: <computed locally>
+[high] Rust panic - attempt to divide by zero
+  File: src/lib.rs:42
+  ...
+[high] Rust compiler error - cannot find value `missing` in this scope
+  File: src/main.rs:12
+```
+
+Try a broken rule quickly:
+
+```toml
+[[patterns]]
+name = "Bad rule"
+language = "rust"
+start_pattern = "["
+message_pattern = "no capture group"
+```
+
+The warning names `Bad rule` and the failing field; other rules still load and
+`log` still produces its normal report. Limits: 50 rules, 500 regex characters,
+10,000 repetitions; nested/ambiguous quantifiers are rejected to prevent
+catastrophic backtracking on large logs.
+
+## 10. `gh patterns` — repeated errors from the cache
+
+```bash
+ci-context gh patterns --repo owner/repo --since 7d --no-color
+```
+
+```text
+Repeated Error Patterns — owner/repo
+Coverage: 4 complete cached scan(s) · scan window: 2026-01-01T00:00:00Z → 2026-01-03T00:00:00Z · error window: 2026-01-01T00:00:00Z → 2026-01-02T00:00:00Z · filters: since=7d
+
+Count  Runs  Error type        Normalized message  First seen            Last seen             Latest run  Fingerprint
+    3     2  Python Traceback  valueerror: boom    2026-01-01T00:00:00Z  2026-01-02T00:00:00Z       12346  a2d5a73db56e900b
+```
+
+Attempts of the same run count separately. Only fresh `status='complete'`
+scans contribute. `--scan` first scans the latest 10 failed runs (or `--scan
+20`) and prints progress plus any warnings to stderr. A pure cache view without
+`--scan` requires no token and makes no network calls. With an empty cache the
+terminal output is:
+
+```text
+Coverage: 0 complete cached scan(s) · scan window: none · error window: none
+No complete cached scans found for owner/repo. Run 'ci-context gh run <run-id>' or 'ci-context gh patterns --scan' to populate the cache first.
+```
+
+## 11. `gh compare` — new / persisting / resolved
+
+```bash
+ci-context gh compare 12345 12346 --attempt-a 1 --attempt-b 2 --no-color
+```
+
+```text
+Run Comparison — A #12345 attempt 1 (CI) → B #12346 attempt 2 (CI)
+
+New (only in B) (1)
+npm ERR! — npm ERR! missing script: build
+  fingerprint eeee5555ffff6666
+
+Persisting (A and B) (1)
+[similar 95.0%] Python Traceback — ValueError: boom 2
+  fingerprint cccc3333dddd4444 · file src/b.py:2
+  matched A fingerprint aaaa1111bbbb2222: ValueError: boom 1
+
+Resolved (only in A) (0)
+(none)
+```
+
+`--json` contains `run_a`, `run_b`, `new`, `persisting` (each with
+`match_type`, `similarity`, full `a` and `b` error objects), `resolved`, and
+`warnings`. Exact fingerprint matches are `exact`; otherwise the same
+`error_type` with normalized-message similarity >0.8 is `similar`.
+
+## 12. `ci-context log` — no GitHub context
+
+```bash
+ci-context log ./build.log --json
+```
+
+```json
+{
+  "mode": "offline",
+  "schema_version": "1.0",
+  "source": "./build.log",
+  "encoding": "utf-8",
+  "language": null,
+  "error_count": 1,
+  "errors": [
+    {
+      "error_type": "Go panic",
+      "message": "runtime error: index out of range [5] with length 3",
+      "file_location": "/home/runner/work/app/pkg/handler/handler.go:87",
+      "confidence": "high",
+      "raw_lines": ["panic: runtime error: index out of range [5] with length 3"],
+      "occurrence_count": 1,
+      "step_name": "",
+      "fingerprint": "0123456789abcdef"
+    }
+  ],
+  "message": ""
+}
+```
+
+There are no fabricated `commit`, `pr`, `history`, or Quick Actions fields in
+this mode. The same command accepts stdin (`cat build.log | ci-context log -`),
+`--encoding cp1252`, `--language go`, `--error-lines`, and `--no-color`.
+Decode errors suggest `--encoding` and exit 1; a clean log exits 0 with a note.
+
+## 13. `gh run --markdown` — shareable report
+
+```bash
+ci-context gh run 12345 --markdown > report.md
+```
+
+````markdown
+# CI Failure Report
+
+## Run Overview
+- Run: **#12345**
+- Workflow: CI
+- Conclusion: failure
+- Attempt: 2
+- URL: https://github.com/owner/repo/actions/runs/12345
+
+## Data Gaps & Warnings
+- **[history]** History analysis failed: rate limited
+
+## Extracted Errors (1 found)
+### Python Traceback
+- Confidence: **high**
+- Message: ValueError: invalid literal for int()
+- File: `src/parser.py:42`
+- Step: test
+- Occurrence: 1
+
+## Commit Context
+_No commit context available._
+
+## PR Context
+_No PR context available._
+
+## History Pattern
+_History analysis skipped._
+
+## Quick Actions
+```bash
+gh run view 12345 --repo owner/repo --attempt 2 --log
+gh run rerun 12345 --repo owner/repo --failed
+```
+````
+
+The Markdown renderer emits no ANSI, retains every warning and data-gap line,
+and includes the same error confidence, raw lines, sections and Quick Actions
+as the terminal report. `--markdown` together with `--json` is a usage error.
+
+## 14. `--comment` and the Action
+
+```bash
+ci-context gh run 12345 --comment
+ci-context gh run 12345 --json --comment
+```
+
+The comment body is prefixed with
+`<!-- ci-context:report:12345 -->` and otherwise contains the Markdown report.
+It is created on the first run and patched in place on repeats. Lookup scans
+the PR's issue comments (100 per page, up to 10 pages). A missing PR,
+permission error, or network failure appends a `source="comment"` warning,
+still renders the report, and exits 0.
+
+Example workflow using the bundled action:
+
+```yaml
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  report:
+    needs: test
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Analyze failed run
+        uses: TBNLZLDYD/ci-context@v0.4.0
+        with:
+          run-id: ${{ github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repo: ${{ github.repository }}
+```
+
+In a separate `report` job, the failure condition belongs on the job's
+`needs`/`if`, not on the step; a step-level `if: failure()` would be false
+because no step inside the new job has failed.
+
+The composite action runs the checked-out CLI (`uv run ... --project
+"$GITHUB_ACTION_PATH"`) and appends its Markdown stdout to
+`$GITHUB_STEP_SUMMARY`. It uses `--force` because the overall run is still in
+progress while the failed-job logs are already available. It does not mask the
+failure and does not print the token.
+
+---
+
 ## Source-to-output mapping
 
 Every example above is constructed from real code, not guessed. The authoritative
@@ -441,3 +720,9 @@ files:
 | `gh recent` / `gh repo` tables       | `src/ci_context/cli/gh.py::_render_recent_failures` |
 | `cache stats` columns                | `src/ci_context/cli/cache.py::cache_stats`           |
 | Example 1's real failure scenario     | Verified against real failed Run 30432597129        |
+| Markdown sections, warnings, Quick Actions | `output/markdown_renderer.py::render_markdown` |
+| Pattern coverage/table/JSON          | `cache/db.py::aggregate_patterns`, `output/insight_renderer.py`, `output/json_renderer.py` |
+| Compare groups and similarity        | `analysis/comparison.py`, `output/insight_renderer.py` |
+| Offline-only JSON/terminal           | `offline.py`, `output/offline_renderer.py`, `output/json_renderer.py::render_offline_json` |
+| Automatic entry selection            | `selection.py`, `cli/gh.py::last_command`, `cli/gh.py::pr_command` |
+| Comment marker / upsert              | `github/prs.py::build_comment_body`, `github/prs.py::upsert_pr_comment` |
