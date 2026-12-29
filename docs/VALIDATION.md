@@ -28,11 +28,11 @@
 
 按用户追加要求，使用已安装的 `gh` 新建私有临时仓库：
 
-- 仓库：<https://github.com/TBNLZLDYD/ci-context-e2e-20261229-1240>
-- 验证用 PR：<https://github.com/TBNLZLDYD/ci-context-e2e-20261229-1240/pull/1>
+- 仓库：`TBNLZLDYD/ci-context-e2e-20261229-1240`（验证后已按用户要求删除）
+- 验证用 PR：`#1`（随临时仓库删除）
 
-原仓库未提交，因此无法引用尚未发布的 `TBNLZLDYD/ci-context@v0.4.0`。临时仓库把当前
-工作树的 0.4.0 代码与 `action.yml` 复制到 `ci-context-action/`，workflow 通过
+验证时原仓库尚未提交，因此无法引用尚未发布的 `TBNLZLDYD/ci-context@v0.4.0`。临时仓库
+把当时工作树的 0.4.0 代码与 `action.yml` 复制到 `ci-context-action/`，workflow 通过
 `uses: ./ci-context-action` 执行**同一份未提交的 Action 代码**。这验证了 Action 本身，
 但不等于验证远端发布标签。
 
@@ -50,12 +50,12 @@ Workflow 行为：
 
 | 验证项 | 证据 |
 | --- | --- |
-| 真实失败 workflow / Action / Step Summary | Push run [52451457881](https://github.com/TBNLZLDYD/ci-context-e2e-20261229-1240/actions/runs/52451457881)：整体 `failure`（原失败未被掩盖）；`test` failure；`summary` success，Action 步骤和 Step Summary 校验步骤均 success；`comment` 在非 PR 事件上 skipped |
-| 真实 PR 评论幂等 upsert | PR run [52451024107](https://github.com/TBNLZLDYD/ci-context-e2e-20261229-1240/actions/runs/52451024107)：`test` failure、`summary` success、`comment` success、整体仍 `failure`。comment job 日志依次出现 `PR comment created on PR #1.` 与 `PR comment updated on PR #1.`；GitHub API 查询 PR #1 只有 **1 条**带 `<!-- ci-context:report:52451024107 -->` 标记的评论（id `8174575536`），正文 1266 字符，含六个报告章节与真实提取的 `Python Traceback` / `e2e forced failure` / `src/example.py:7` |
-| 真实失败日志提取 | 对 PR run 52451024107 执行完整 `gh run ... --max-history 5 --json`：退出 0；错误为 `Python Traceback`、message `e2e forced failure`、location `src/example.py:7`、confidence `high`；日志覆盖 `1/1`；无警告 |
+| 真实失败 workflow / Action / Step Summary | Push run `52451457881`（临时仓库已删除）：整体 `failure`（原失败未被掩盖）；`test` failure；`summary` success，Action 步骤和 Step Summary 校验步骤均 success；`comment` 在非 PR 事件上 skipped |
+| 真实 PR 评论幂等 upsert | PR run `52451024107`（临时仓库已删除）：`test` failure、`summary` success、`comment` success、整体仍 `failure`。comment job 日志依次出现 `PR comment created on PR #1.` 与 `PR comment updated on PR #1.`；GitHub API 查询 PR #1 只有 **1 条**带 `<!-- ci-context:report:52451024107 -->` 标记的评论（id `8174575536`），正文 1266 字符，含六个报告章节与真实提取的 `Python Traceback` / `e2e forced failure` / `src/example.py:7` |
+| 真实失败日志提取 | 对 PR run `52451024107` 执行完整 `gh run ... --max-history 5 --json`：退出 0；错误为 `Python Traceback`、message `e2e forced failure`、location `src/example.py:7`、confidence `high`；日志覆盖 `1/1`；无警告 |
 | 真实历史匹配 | 同一 run：`history.total_runs_analyzed=3`、`eligible_runs=3`、失败率 100%、trend `stable`，当前错误命中 `exact`（含 3 个历史 run，总 occurrence 4）；PR 上下文成功取得 PR #1 标题 |
-| 真实 `gh last` / `gh pr` | 在临时仓库中 `gh last` 选中最新失败 run 52451024107，并在 stderr 列出其余候选；`gh pr 1` 解析当前 head `c766c8d6241d` 并选中同一 run；两者都成功提取错误 |
-| 真实 `gh patterns --scan` | 初始完整历史扫描缓存 3 个 complete scan；`gh patterns --scan 5` 扫描当前 run 后输出 4 个 complete scan，出现次数 4、涉及 run 数 4、latest run 52451024107，进度与结果正确；纯缓存模式不联网 |
+| 真实 `gh last` / `gh pr` | 在临时仓库中 `gh last` 选中最新失败 run `52451024107`，并在 stderr 列出其余候选；`gh pr 1` 解析当前 head `c766c8d6241d` 并选中同一 run；两者都成功提取错误 |
+| 真实 `gh patterns --scan` | 初始完整历史扫描缓存 3 个 complete scan；`gh patterns --scan 5` 扫描当前 run 后输出 4 个 complete scan，出现次数 4、涉及 run 数 4、latest run `52451024107`，进度与结果正确；纯缓存模式不联网 |
 | 真实 `gh compare` | `gh compare 52450911833 52451024107 --json` 输出 `new=[]`、`resolved=[]`、`persisting=[exact, similarity=1.0, "e2e forced failure"]`，无警告 |
 | 真实 GitHub API 降级（原仓库） | 过期日志 410 时仍退出 0 并给出 coverage/warning，不伪造错误；详见上节 |
 
@@ -69,7 +69,7 @@ README/EXAMPLES 和 `tests/test_action.py`，修正后的真实运行确认 Acti
 - 自动化质量门全部通过；真实临时仓库中已验证失败日志提取、历史匹配、`gh last` / `gh pr` /
   `gh patterns` / `gh compare`、真实 composite Action 写入 Step Summary、真实 PR 评论
   created→updated 幂等更新，以及原失败结论未被掩盖。
-- 唯一没有远程验证的是已发布标签形式的 `uses: TBNLZLDYD/ci-context@v0.4.0`：这需要先经
-  用户同意提交、打标签并推送/发布；本次严格没有改动原仓库的历史。临时仓库执行的是同一
-  工作树复制出的本地 composite action。
-- 临时私有仓库目前保留供复核，可在确认后删除；没有向原仓库写入 PR 评论或提交。
+- `uses: TBNLZLDYD/ci-context@v0.4.0` 的标签形式需在发布该标签后复核；验证阶段执行的
+  是同一工作树复制出的本地 composite action，而不是远端标签。
+- 临时私有仓库已按用户要求删除；上述 run ID 仅作为历史验证记录保留，不再对应可访问的
+  GitHub 页面。没有向原仓库写入测试 PR 评论。

@@ -16,8 +16,9 @@ criteria. A private temporary repository verified a real failed run's log
 extraction and history matching, `gh last` / `gh pr` / `gh patterns` /
 `gh compare`, the composite Action writing a full report to Step Summary, and
 PR comment created→updated idempotency with no masking of the original
-failure. The published `@v0.4.0` tag form remains unverified until the user
-approves committing/tagging the original repository. There is no
+failure. The published `@v0.4.0` tag form should be smoke-tested after the
+release tag exists; the end-to-end run used a local composite-action copy of
+the verified working tree. There is no
 `architecture.md`; this file, the README, and `docs/PRD.md` are the current
 sources of truth.
 
@@ -141,11 +142,11 @@ None currently known. The 2026-12-27 audit fixes are covered by the test suite (
 
 - NFR-9 was exercised in the private temporary repository
   `TBNLZLDYD/ci-context-e2e-20261229-1240` (run 52451024107 / push run
-  52451457881). Evidence and caveats are recorded in `docs/VALIDATION.md`.
+  52451457881), which was deleted after verification. Evidence and caveats
+  are recorded in `docs/VALIDATION.md`.
 - The e2e used `uses: ./ci-context-action` with the current working tree copied
-  into the temp repo, because the original repo intentionally has no commit or
-  release tag. Verify the remote `@v0.4.0` reference after the user approves a
-  release.
+  into the temp repo, before the 0.4.0 commits and release tag existed. The
+  remote `@v0.4.0` reference should be smoke-tested after tagging.
 - A real run found that putting `if: failure()` on the Action step inside a
   dedicated `needs` job skips it (no earlier step failed in that job). The
   example and docs now put the condition on the job only; `tests/test_action.py`
