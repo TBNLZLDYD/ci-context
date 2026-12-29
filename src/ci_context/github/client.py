@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import ssl
 import time
 from collections.abc import Callable
 from typing import Any, TypeVar
@@ -105,6 +106,7 @@ class GitHubClient:
                 timeout=10.0,
                 follow_redirects=True,
                 trust_env=False,
+                verify=_httpx_verify_context(),
             )
         except BaseException:
             # A raised __init__ means close() (and any `with` block) is never
@@ -272,6 +274,25 @@ def _strip_proxy_env() -> dict[str, str]:
         if val is not None:
             saved[key] = val
     return saved
+
+
+def _httpx_verify_context() -> ssl.SSLContext | bool:
+    """Honour a configured CA bundle without re-enabling ambient proxies.
+
+    ``trust_env=False`` intentionally ignores proxy variables but also stops
+    httpx from reading a custom CA path. Corporate TLS inspection needs that CA
+    while the process still wants proxy suppression, so load the bundle
+    explicitly and let requests/PyGithub pick up the same standard variables
+    through their own trust settings.
+    """
+    ca_file = os.environ.get("SSL_CERT_FILE") or os.environ.get("REQUESTS_CA_BUNDLE")
+    if not ca_file:
+        return True
+    try:
+        return ssl.create_default_context(cafile=ca_file)
+    except (OSError, ssl.SSLError) as exc:
+        logger.warning("Could not load custom CA bundle %s: %s", ca_file, exc)
+        return True
 
 
 def _restore_proxy_env(saved: dict[str, str]) -> None:
