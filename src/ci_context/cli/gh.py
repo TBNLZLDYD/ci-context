@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import io
 import json
-from typing import NoReturn
+from typing import Annotated, NoReturn
 
 import typer
 from rich.console import Console
@@ -14,8 +14,10 @@ from rich.text import Text
 from ci_context.analysis.comparison import build_run_comparison
 from ci_context.analysis.extractor import _MAX_RAW_LINES
 from ci_context.analysis.matcher import compute_trend
+from ci_context.analysis.patterns import apply_user_patterns
 from ci_context.cache.db import aggregate_patterns, parse_since_days
 from ci_context.cli.repo_utils import resolve_repo
+from ci_context.config import load_config
 from ci_context.github.auth import resolve_token
 from ci_context.github.client import GitHubClient
 from ci_context.github.exceptions import (
@@ -30,7 +32,7 @@ from ci_context.github.jobs import (
     RATE_ELIGIBLE_CONCLUSIONS,
     get_failed_jobs,
 )
-from ci_context.github.prs import get_pr_head_sha
+from ci_context.github.prs import find_pr_number, get_pr_head_sha, upsert_pr_comment
 from ci_context.github.runs import get_run, list_workflow_runs
 from ci_context.models import FailureReport, ReportWarning, WorkflowRunInfo
 from ci_context.output.insight_renderer import render_comparison, render_patterns
@@ -39,6 +41,7 @@ from ci_context.output.json_renderer import (
     render_json,
     render_patterns_json,
 )
+from ci_context.output.markdown_renderer import render_markdown
 from ci_context.output.rich_renderer import render_report
 from ci_context.report_builder import (
     assemble_failure_report,
@@ -61,6 +64,12 @@ console = Console(stderr=True)
 
 _MAX_RUN_LOOKBACK = 100
 _MAX_SCAN_RUNS = 100
+
+
+def _validate_output_flags(json_output: bool, markdown_output: bool) -> None:
+    if json_output and markdown_output:
+        console.print(Text("Error: --markdown and --json cannot be used together.", style="red"))
+        raise typer.Exit(2)
 
 
 def _resolve_token_or_exit(token: str | None) -> str:
@@ -94,8 +103,10 @@ def _check_rate_limit(client: GitHubClient) -> None:
 
 
 def _apply_config_patterns() -> None:
-    """Pattern config wiring arrives with the 0.4.0 commit."""
-    return None
+    config = load_config()
+    apply_user_patterns(config.patterns)
+    for warning in config.warnings:
+        console.print(Text(f"Warning [config]: {warning}", style="yellow"))
 
 
 def _print_report_warnings(report: FailureReport) -> None:
@@ -107,13 +118,45 @@ def _emit_report(
     report: FailureReport,
     *,
     json_output: bool,
+    markdown_output: bool,
     no_color: bool,
     error_lines: int,
 ) -> None:
     if json_output:
         typer.echo(render_json(report))
+    elif markdown_output:
+        typer.echo(render_markdown(report, error_lines=error_lines))
     else:
         typer.echo(render_report(report, no_color=no_color, error_lines=error_lines))
+
+
+def _publish_comment(client: GitHubClient, repo_str: str, report: FailureReport) -> None:
+    pr_number = report.pr.number if report.pr is not None else None
+    if pr_number is None:
+        pr_number = find_pr_number(
+            client, repo_str, report.run.id, warnings=report.warnings
+        )
+    if pr_number is None:
+        report.warnings.append(
+            ReportWarning(
+                source="comment",
+                message=(
+                    f"No pull request is associated with run {report.run.id}; "
+                    "skipped --comment."
+                ),
+            )
+        )
+        return
+    action = upsert_pr_comment(
+        client,
+        repo_str,
+        pr_number,
+        report.run.id,
+        render_markdown(report),
+        warnings=report.warnings,
+    )
+    if action is not None:
+        console.print(Text(f"PR comment {action} on PR #{pr_number}.", style="dim"))
 
 
 def _emit_no_failed_run(json_output: bool, message: str) -> NoReturn:
@@ -164,11 +207,19 @@ def run_command(
         help=f"Raw log lines per error (max {_MAX_RAW_LINES}).",
     ),
     json_output: bool = typer.Option(False, "--json", "-j", help="Output as JSON."),
+    markdown_output: Annotated[
+        bool, typer.Option("--markdown", help="Output as Markdown.")
+    ] = False,
+    comment: Annotated[
+        bool,
+        typer.Option("--comment", help="Create or update the report comment on the run's PR."),
+    ] = False,
     no_color: bool = typer.Option(False, "--no-color", help="Disable colored output."),
     token: str | None = typer.Option(None, "--token", help="GitHub API token."),
 ) -> None:
     """Analyze a single GitHub Actions run and generate a failure report."""
     verbose = ctx.obj.get("verbose", False)
+    _validate_output_flags(json_output, markdown_output)
 
     if attempt is not None and attempt < 1:
         console.print("[red]Error:[/red] --attempt must be at least 1.")
@@ -206,10 +257,13 @@ def run_command(
                 no_history=no_history,
                 max_history=max_history,
             )
+            if comment:
+                _publish_comment(client, repo_str, report)
             _print_report_warnings(report)
             _emit_report(
                 report,
                 json_output=json_output,
+                markdown_output=markdown_output,
                 no_color=no_color,
                 error_lines=error_lines,
             )
@@ -244,11 +298,15 @@ def last_command(
         5, "--error-lines", help=f"Raw log lines per error (max {_MAX_RAW_LINES})."
     ),
     json_output: bool = typer.Option(False, "--json", "-j", help="Output as JSON."),
+    markdown_output: Annotated[
+        bool, typer.Option("--markdown", help="Output as Markdown.")
+    ] = False,
     no_color: bool = typer.Option(False, "--no-color", help="Disable colored output."),
     token: str | None = typer.Option(None, "--token", help="GitHub API token."),
 ) -> None:
     """Analyze the most recent failed run in the repository."""
     verbose = ctx.obj.get("verbose", False)
+    _validate_output_flags(json_output, markdown_output)
     resolved_token, repo_str = _resolve_auth_and_repo(token, repo)
     try:
         with GitHubClient(resolved_token, repo_str) as client:
@@ -283,6 +341,7 @@ def last_command(
             _emit_report(
                 report,
                 json_output=json_output,
+                markdown_output=markdown_output,
                 no_color=no_color,
                 error_lines=error_lines,
             )
@@ -316,11 +375,15 @@ def pr_command(
         5, "--error-lines", help=f"Raw log lines per error (max {_MAX_RAW_LINES})."
     ),
     json_output: bool = typer.Option(False, "--json", "-j", help="Output as JSON."),
+    markdown_output: Annotated[
+        bool, typer.Option("--markdown", help="Output as Markdown.")
+    ] = False,
     no_color: bool = typer.Option(False, "--no-color", help="Disable colored output."),
     token: str | None = typer.Option(None, "--token", help="GitHub API token."),
 ) -> None:
     """Analyze the newest failed run on the current head of a pull request."""
     verbose = ctx.obj.get("verbose", False)
+    _validate_output_flags(json_output, markdown_output)
     if pr_number < 1:
         console.print("[red]Error:[/red] PR number must be at least 1.")
         raise typer.Exit(1)
@@ -359,6 +422,7 @@ def pr_command(
             _emit_report(
                 report,
                 json_output=json_output,
+                markdown_output=markdown_output,
                 no_color=no_color,
                 error_lines=error_lines,
             )

@@ -249,5 +249,14 @@ class TestPrCommand(_SelectionCommandCase):
         mock_token.assert_not_called()
         self.assertTrue(mock_console.print.called)
 
+    def test_markdown_and_json_conflict_is_usage_error_before_auth(self) -> None:
+        with patch("ci_context.cli.gh.resolve_token") as mock_token:
+            result = CliRunner().invoke(
+                app, ["gh", "pr", "123", "--markdown", "--json"]
+            )
+        self.assertEqual(result.exit_code, 2)
+        mock_token.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

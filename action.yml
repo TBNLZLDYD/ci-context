@@ -1,0 +1,80 @@
+name: ci-context Failure Report
+description: >-
+  Generate the ci-context Markdown report for a failed workflow run and append
+  it to the job's Step Summary. The action fails if analysis fails and never
+  changes the original job conclusion.
+
+# Minimum permissions for the calling job:
+#   permissions:
+#     contents: read        # commit diff for the failed run
+#     actions: read         # run, jobs, logs, and history
+#     pull-requests: read   # PR context when the run belongs to a PR
+#
+# `ci-context ... --comment` additionally needs `pull-requests: write`; this
+# action only writes the Step Summary and never posts PR comments.
+#
+# Usage (place the step after the commands that can fail):
+#   If you move this into a separate `report` job that has `needs: test` and a
+#   job-level `if: failure()`, do NOT repeat `if: failure()` on the step: no
+#   step inside the new job has failed, so that condition would skip the action.
+#   permissions:
+#     contents: read
+#     actions: read
+#     pull-requests: read
+#   steps:
+#     - name: Build and test
+#       run: uv run pytest -q
+#     - name: Analyze failed run
+#       if: failure()
+#       uses: TBNLZLDYD/ci-context@v0.4.0
+#       with:
+#         run-id: ${{ github.run_id }}
+#         github-token: ${{ secrets.GITHUB_TOKEN }}
+#         repo: ${{ github.repository }}
+#
+# The CLI runs from this action's own checkout (`GITHUB_ACTION_PATH`), so the
+# action ref and the CLI version always match and a PyPI release is not
+# required. `uv` and bash are the only runtime prerequisites.
+
+inputs:
+  run-id:
+    description: "ID of the failed (or still-running) workflow run to analyze."
+    required: true
+  github-token:
+    description: >-
+      GitHub token used to read the run. Pass the workflow's GITHUB_TOKEN
+      secret; needs contents: read, actions: read, and pull-requests: read.
+    required: true
+  repo:
+    description: >-
+      Repository in owner/repo format. Defaults to GITHUB_REPOSITORY, the
+      caller's repository.
+    required: false
+    default: ""
+
+runs:
+  using: composite
+  steps:
+    - name: Install uv
+      uses: astral-sh/setup-uv@v5
+
+    - name: Write ci-context report to Step Summary
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        CI_CONTEXT_RUN_ID: ${{ inputs.run-id }}
+        CI_CONTEXT_REPO: ${{ inputs.repo }}
+      run: |
+        set -euo pipefail
+        report_file="$(mktemp)"
+        trap 'rm -f "$report_file"' EXIT
+        repo="${CI_CONTEXT_REPO:-${GITHUB_REPOSITORY:-}}"
+        args=(gh run "$CI_CONTEXT_RUN_ID" --force --markdown --token "$GITHUB_TOKEN")
+        if [ -n "$repo" ]; then
+          args+=(--repo "$repo")
+        fi
+        # The overall run is still in progress while this step executes; --force
+        # lets the CLI analyze the failed jobs that have already completed.
+        uv run --quiet --no-dev --project "$GITHUB_ACTION_PATH" \
+          ci-context "${args[@]}" > "$report_file"
+        cat "$report_file" >> "$GITHUB_STEP_SUMMARY"

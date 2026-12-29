@@ -1,0 +1,44 @@
+name: CI with failure report
+
+on:
+  push:
+  pull_request:
+
+# Minimum permissions for the report: read the commit, the run/jobs/logs, and
+# the PR context. Add `pull-requests: write` only if you also post the report
+# as a PR comment (ci-context gh run <id> --comment) in a custom step.
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+      - name: Install dependencies
+        run: uv sync --frozen
+      - name: Run tests
+        run: uv run pytest -q
+
+  report:
+    needs: test
+    # Runs only when the test job failed; the workflow conclusion stays failed.
+    if: failure()
+    runs-on: ubuntu-latest
+    steps:
+      # failure() is true here because the ancestor `test` job failed. That job
+      # is already complete, so its logs are available even though the overall
+      # workflow run is still in progress (the action passes --force). Do not
+      # repeat `if: failure()` on this step: inside the report job no earlier
+      # step has failed, so the step condition would be false and skip it.
+      - name: Analyze failed run
+        uses: TBNLZLDYD/ci-context@v0.4.0
+        with:
+          run-id: ${{ github.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          repo: ${{ github.repository }}

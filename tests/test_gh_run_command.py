@@ -101,6 +101,8 @@ class TestRunCommandConclusionHandling(unittest.TestCase):
                     max_history=30,
                     error_lines=5,
                     json_output=json_output,
+                    markdown_output=False,
+                    comment=False,
                     no_color=False,
                     token=None,
                 )
@@ -196,6 +198,33 @@ class TestRunCommandConclusionHandling(unittest.TestCase):
             "Warning [job_logs]: missing log",
             str(console.print.call_args_list),
         )
+
+    def test_markdown_and_json_together_is_a_usage_error_before_auth(self):
+        console = MagicMock()
+        with (
+            patch("ci_context.cli.gh.console", console),
+            patch("ci_context.cli.gh.resolve_token") as mock_token,
+            self.assertRaises(typer.Exit) as raised,
+        ):
+            run_command(
+                ctx=_make_mock_ctx(),
+                run_id=12345,
+                repo=None,
+                attempt=None,
+                force=False,
+                no_history=False,
+                no_pr=False,
+                max_history=30,
+                error_lines=5,
+                json_output=True,
+                markdown_output=True,
+                no_color=False,
+                token=None,
+            )
+        self.assertEqual(raised.exception.exit_code, 2)
+        self.assertIn("cannot be used together", str(console.print.call_args_list))
+        mock_token.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

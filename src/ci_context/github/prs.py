@@ -38,6 +38,12 @@ MAX_PR_BODY_CHARS = 500
 # current verdict (a dismissed approval is no longer an approval).
 _DECISION_REVIEW_STATES = {"APPROVED", "CHANGES_REQUESTED"}
 
+# Marker is scoped to a run so rerunning the same analysis updates its own
+# comment without overwriting a report someone posted for another run.
+COMMENT_MARKER_TEMPLATE = "<!-- ci-context:report:{run_id} -->"
+_MAX_COMMENT_PAGES = 10
+
+
 def get_pr_head_sha(
     client: GitHubClient,
     owner_repo: str,
@@ -55,6 +61,96 @@ def get_pr_head_sha(
     if not isinstance(sha, str) or not sha:
         raise ValueError(f"Pull request #{pr_number} has no head SHA")
     return sha
+
+
+def build_comment_body(markdown_report: str, run_id: int) -> str:
+    """Attach the hidden per-run marker to a Markdown report."""
+    marker = COMMENT_MARKER_TEMPLATE.format(run_id=run_id)
+    return f"{marker}\n{markdown_report}"
+
+
+def upsert_pr_comment(
+    client: GitHubClient,
+    owner_repo: str,
+    pr_number: int,
+    run_id: int,
+    markdown_report: str,
+    *,
+    warnings: list[ReportWarning] | None = None,
+) -> str | None:
+    """Create or update this run's PR report comment.
+
+    Returns ``"created"`` / ``"updated"`` on success and ``None`` on any API
+    failure. Commenting is auxiliary, so failures are reported as warnings and
+    never propagate to abort the main report. Writes deliberately bypass the
+    retrying helper: retrying a create could post the same comment twice.
+    """
+    action: str | None = None
+    try:
+        owner, repo_name = owner_repo.split("/", 1)
+        if not owner or not repo_name:
+            raise ValueError(f"Invalid repository {owner_repo!r}; expected owner/repo")
+        marker = COMMENT_MARKER_TEMPLATE.format(run_id=run_id)
+        body = build_comment_body(markdown_report, run_id)
+        comments_url = f"/repos/{owner}/{repo_name}/issues/{pr_number}/comments"
+        existing_id = _find_existing_comment(client, comments_url, marker)
+        if existing_id is None:
+            response = client.httpx_client.post(comments_url, json={"body": body})
+            action = "created"
+        else:
+            response = client.httpx_client.patch(
+                f"/repos/{owner}/{repo_name}/issues/comments/{existing_id}",
+                json={"body": body},
+            )
+            action = "updated"
+        response.raise_for_status()
+        return action
+    except Exception as exc:
+        logger.warning(
+            "Could not publish PR comment for run %d on PR #%d: %s",
+            run_id,
+            pr_number,
+            exc,
+        )
+        if warnings is not None:
+            warnings.append(
+                ReportWarning(
+                    source="comment",
+                    message=(
+                        f"Could not publish PR comment for run {run_id}: {exc}. "
+                        "The report was still generated."
+                    ),
+                )
+            )
+        return None
+
+
+def _find_existing_comment(
+    client: GitHubClient,
+    comments_url: str,
+    marker: str,
+) -> int | None:
+    """Return the first comment id carrying ``marker``, bounded by ten pages."""
+    for page in range(1, _MAX_COMMENT_PAGES + 1):
+        response = client.get(f"{comments_url}?per_page=100&page={page}")
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, list):
+            raise ValueError("PR comments response is not a JSON list")
+        for item in payload:
+            if not isinstance(item, dict):
+                raise ValueError("PR comments response contains a non-object entry")
+            body = item.get("body")
+            if isinstance(body, str) and marker in body:
+                raw_id = item.get("id")
+                if isinstance(raw_id, int):
+                    return raw_id
+                # Without an id we cannot update, and creating a new comment
+                # would duplicate the report — surface the malformed payload.
+                raise ValueError("PR comment carrying the report marker has no integer id")
+        if len(payload) < 100:
+            return None
+    return None
 
 
 def find_pr_number(
