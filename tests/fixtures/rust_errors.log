@@ -1,0 +1,26 @@
+   Compiling app v0.1.0 (/home/runner/work/app)
+error[E0425]: cannot find value `missing` in this scope
+ --> src/main.rs:12:13
+   |
+12 |     let x = missing + 1;
+   |             ^^^^^^^ not found in this scope
+
+error: could not compile `app` (bin "app") due to 1 previous error
+
+running 3 tests
+test tests::test_ok ... ok
+test tests::test_panic_current ... FAILED
+
+failures:
+
+---- tests::test_panic_current stdout ----
+thread 'tests::test_panic_current' panicked at src/lib.rs:42:9:
+attempt to divide by zero
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+failures:
+    tests::test_panic_current
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+thread 'main' panicked at 'index out of bounds: the len is 3 but the index is 5', src/old.rs:10:5

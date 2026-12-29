@@ -1,0 +1,8 @@
+Running phpunit...
+PHP Fatal error:  Uncaught Error: Call to undefined function missing_function() in /var/www/html/index.php:10
+Stack trace:
+#0 /var/www/html/index.php(20): main()
+#1 {main}
+  thrown in /var/www/html/index.php on line 10
+
+PHP Parse error:  syntax error, unexpected token "}" in /var/www/html/app.php on line 42

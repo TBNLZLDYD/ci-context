@@ -1,0 +1,10 @@
+Build started...
+Program.cs(12,5): error CS0103: The name 'missing' does not exist in the current context
+Program.cs(20,1): error CS1002: ; expected
+
+Unhandled exception. System.InvalidOperationException: Sequence contains no elements
+   at System.Linq.ThrowHelper.ThrowNoElementsException()
+   at App.Program.Run() in /home/runner/work/app/Program.cs:line 42
+
+System.NullReferenceException: Object reference not set to an instance of an object
+   at App.Program.Main() in /home/runner/work/app/Program.cs:line 17

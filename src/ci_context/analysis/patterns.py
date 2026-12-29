@@ -66,9 +66,16 @@ class ErrorPattern:
             return None
         m = matches[-1] if self.location_select == "last" else matches[0]
         # Patterns with 2 groups (file + line) are formatted as "file:line";
-        # single-group patterns return the group value directly.
+        # single-group patterns return the group value directly, while a
+        # group-free pattern uses the whole match.
         if m.lastindex == 2:
             return f"{m.group(1)}:{m.group(2)}"
+        if m.lastindex == 3:
+            # file:line:column is accepted for compatibility with the PRD's
+            # documented custom-pattern example; the report format is file:line.
+            return f"{m.group(1)}:{m.group(2)}"
+        if m.lastindex is None:
+            return m.group(0)
         return m.group(1)
 
 
@@ -91,6 +98,11 @@ def get_patterns(language: str | None = None) -> list[ErrorPattern]:
     return _PATTERNS.get(language, [])
 
 
+def get_languages() -> list[str]:
+    """Return the registered language names in deterministic order."""
+    return sorted(_PATTERNS)
+
+
 # ---------------------------------------------------------------------------
 # Built-in Python error patterns
 # ---------------------------------------------------------------------------
@@ -108,6 +120,9 @@ register(
         location_pattern=re.compile(r'File "(.+?)", line (\d+)'),
         end_condition="blank_line",
         location_select="last",
+        # Ruby also starts a backtrace with "Traceback (most recent call
+        # last):"; Python frames use 'File "...", line N' instead of "from".
+        context_pattern=re.compile(r'^\s*File ".+", line \d+', re.MULTILINE),
     )
 )
 
@@ -271,7 +286,8 @@ register(
         # or Node, not Java. Accept Java only when the exception is
         # package-qualified or the block contains a Java stack frame.
         context_pattern=re.compile(
-            r"^(?:[A-Za-z_$][\w$]*\.)+[A-Za-z_$][\w$]*(?:Exception|Error|Throwable):|"
+            r"^(?!(?:System|Microsoft)(?:\.|$))"
+            r"(?:[A-Za-z_$][\w$]*\.)+[A-Za-z_$][\w$]*(?:Exception|Error|Throwable):|"
             r"^\s*at\s+[\w.$<>]+\([\w.]+\.java:\d+\)",
             re.MULTILINE,
         ),
@@ -553,3 +569,192 @@ register(
         end_condition="next_start",
     )
 )
+
+
+# ---------------------------------------------------------------------------
+# Built-in Rust, C#, Ruby and PHP patterns
+# ---------------------------------------------------------------------------
+
+# Rust panic (current format): the message lives on the line after the
+# "panicked at file:line:col:" header.
+register(
+    ErrorPattern(
+        name="Rust panic",
+        language="rust",
+        start_pattern=re.compile(r"^thread '.*?' panicked at .+\.rs:\d+:\d+:"),
+        message_pattern=re.compile(
+            r"^thread '.*?' panicked at .+\.rs:\d+:\d+:\n(.+)$", re.MULTILINE
+        ),
+        location_pattern=re.compile(r"panicked at (.+?\.rs):(\d+):\d+:"),
+        end_condition="blank_line",
+    )
+)
+
+# Rust panic (legacy format): the message is quoted on the header line.
+register(
+    ErrorPattern(
+        name="Rust panic (legacy)",
+        language="rust",
+        start_pattern=re.compile(r"^thread '.*?' panicked at '"),
+        message_pattern=re.compile(r"^thread '.*?' panicked at '(.+)'", re.MULTILINE),
+        location_pattern=re.compile(r", ([^,\n]+\.rs):(\d+):\d+"),
+        end_condition="blank_line",
+    )
+)
+
+# rustc diagnostics: error[E0425]: ... followed by an arrow to the source. The
+# optional code form keeps plain "error: could not compile" summaries useful.
+register(
+    ErrorPattern(
+        name="Rust compiler error",
+        language="rust",
+        start_pattern=re.compile(r"^error(?:\[E\d{4}\])?:\s+"),
+        message_pattern=re.compile(
+            r"^error(?:\[E\d{4}\])?:\s+(.+)$", re.MULTILINE
+        ),
+        location_pattern=re.compile(r"-->\s*(.+?\.rs):(\d+):\d+"),
+        end_condition="blank_line",
+    )
+)
+
+# Cargo test failure summary.
+register(
+    ErrorPattern(
+        name="Rust test failure",
+        language="rust",
+        start_pattern=re.compile(r"^test .+ \.\.\. FAILED$"),
+        message_pattern=re.compile(r"^test (.+ \.\.\. FAILED)$", re.MULTILINE),
+        location_pattern=None,
+        end_condition="next_start",
+    )
+)
+
+# .NET exception + stack frame with a C# source location. The context guard
+# requires C# evidence so a bare Java/Python exception line is never claimed.
+register(
+    ErrorPattern(
+        name="C# exception",
+        language="csharp",
+        start_pattern=re.compile(
+            r"^(?:Unhandled exception\.\s+)?[\w.]+(?:Exception|Error):\s"
+        ),
+        message_pattern=re.compile(
+            r"^(?:Unhandled exception\.\s+)?([\w.]+(?:Exception|Error):\s*.+)$",
+            re.MULTILINE,
+        ),
+        location_pattern=re.compile(
+            r"^\s*at .+? in (.+?\.cs):line (\d+)", re.MULTILINE
+        ),
+        end_condition="blank_line",
+        context_pattern=re.compile(
+            r"^Unhandled exception\.\s+|^\s*at .+ in .+\.cs:line \d+",
+            re.MULTILINE,
+        ),
+    )
+)
+
+# MSBuild / Roslyn compiler diagnostics, e.g.
+# "Program.cs(12,5): error CS0103: The name 'x' does not exist".
+register(
+    ErrorPattern(
+        name="C# compiler error",
+        language="csharp",
+        start_pattern=re.compile(r"^.+\.cs\(\d+,\d+\):\s*error\s+[A-Z]+\d+:\s*"),
+        message_pattern=re.compile(
+            r"^.+\.cs\(\d+,\d+\):\s*error\s+([A-Z]+\d+:\s*.+)$", re.MULTILINE
+        ),
+        location_pattern=re.compile(r"^(.+?\.cs)\((\d+),\d+\):\s*error\s+"),
+        end_condition="next_start",
+    )
+)
+
+# Ruby exception line: "app.rb:10:in `divide': divided by zero (ZeroDivisionError)".
+register(
+    ErrorPattern(
+        name="Ruby exception",
+        language="ruby",
+        start_pattern=re.compile(r"^[^\s].*\.rb:\d+:in [`'].*: .+"),
+        message_pattern=re.compile(
+            r"^.+\.rb:\d+:in [`'][^`']*[`']:\s*(.+?)(?:\s+\([A-Z][\w:]*\))?$",
+            re.MULTILINE,
+        ),
+        location_pattern=re.compile(r"^(.+?\.rb):(\d+):in [`']", re.MULTILINE),
+        end_condition="next_start",
+    )
+)
+
+# Ruby's "Traceback" header uses "from" frames and a final .rb error line,
+# unlike Python's 'File ... line ...' frames. The context guard separates both.
+register(
+    ErrorPattern(
+        name="Ruby backtrace",
+        language="ruby",
+        start_pattern=re.compile(r"^Traceback \(most recent call last\):"),
+        message_pattern=re.compile(
+            r"^.+?:\s+(.+?)\s+\([A-Z][\w:]*(?:Error|Exception)\)\s*$",
+            re.MULTILINE,
+        ),
+        location_pattern=re.compile(r"([^\s:]+\.rb):(\d+):in [`']"),
+        end_condition="blank_line",
+        context_pattern=re.compile(r"^\s*(?:\d+:?\s*)?from .+\.rb:\d+:in [`']", re.MULTILINE),
+        location_select="last",
+    )
+)
+
+# PHP fatal/parse diagnostics; the location may use ":line" or " on line N".
+register(
+    ErrorPattern(
+        name="PHP error",
+        language="php",
+        start_pattern=re.compile(
+            r"^(?:PHP )?(?:Fatal error|Parse error|Recoverable fatal error):\s+"
+        ),
+        message_pattern=re.compile(
+            r"^(?:PHP )?(?:Fatal error|Parse error|Recoverable fatal error):\s+(.+)$",
+            re.MULTILINE,
+        ),
+        location_pattern=re.compile(r" in (.+?\.php)(?::| on line )(\d+)"),
+        end_condition="blank_line",
+    )
+)
+
+
+# ---------------------------------------------------------------------------
+# User-pattern merging — built-ins stay intact unless explicitly overridden
+# ---------------------------------------------------------------------------
+
+_BUILTIN_PATTERNS: dict[str, list[ErrorPattern]] = {
+    language: list(items) for language, items in _PATTERNS.items()
+}
+
+
+def apply_user_patterns(user_patterns: list[ErrorPattern]) -> None:
+    """Rebuild the effective registry from built-ins plus user patterns.
+
+    A user pattern with the same (language, name) replaces the built-in in
+    place; every other user pattern is appended to its language. Rebuilding
+    makes repeated CLI calls idempotent and prevents stale rules from an
+    earlier config from leaking into a later one.
+    """
+    effective = {language: list(items) for language, items in _BUILTIN_PATTERNS.items()}
+    for user in user_patterns:
+        bucket = effective.setdefault(user.language, [])
+        matches = [index for index, existing in enumerate(bucket) if existing.name == user.name]
+        if matches:
+            # Built-ins can share a name (the two Node "Error + stack" entries).
+            # A name override must remove all of them or a leftover still wins.
+            bucket[matches[0]] = user
+            for index in reversed(matches[1:]):
+                del bucket[index]
+        else:
+            bucket.append(user)
+    _PATTERNS.clear()
+    _PATTERNS.update(effective)
+
+
+def reset_user_patterns() -> None:
+    """Restore the built-in-only registry (used by tests and config reloads)."""
+    _PATTERNS.clear()
+    _PATTERNS.update(
+        {language: list(items) for language, items in _BUILTIN_PATTERNS.items()}
+    )

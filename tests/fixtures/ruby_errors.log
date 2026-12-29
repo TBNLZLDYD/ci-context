@@ -1,0 +1,8 @@
+Running tests...
+Traceback (most recent call last):
+	2: from app.rb:20:in `<main>'
+	1: from app.rb:12:in `run'
+app.rb:10:in `divide': divided by zero (ZeroDivisionError)
+
+app.rb:15:in `fetch': undefined method `name' for nil (NoMethodError)
+config.rb:7:in `load': cannot load such file -- missing (LoadError)
